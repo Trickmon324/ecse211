@@ -55,21 +55,21 @@ LEFT_LIGHT_PORT = 4
 # ---------------------------------------------------------------------------
 WHEEL_RADIUS = 2.1          # TODO cm (RUN_MODE = "calibrate_straight" suggests a value)
 RIGHT_WHEEL_SCALE = 1.0
-TRACK_WIDTH = 13.5          # TODO cm between the centres of the two drive wheels
+TRACK_WIDTH = 15         # TODO cm between the centres of the two drive wheels
 RIGHT_TURN_FACTOR = 1.0     # TODO from RUN_MODE = "calibrate_turn"
 LEFT_TURN_FACTOR = 1.0      # TODO from RUN_MODE = "calibrate_turn"
-SENSOR_OFFSET = 12.0        # TODO cm the light sensors sit ahead of the axle
-SENSOR_SEPARATION = 6.3     # TODO cm between the two light sensors
+SENSOR_OFFSET = 4.7        # TODO cm the light sensors sit ahead of the axle
+SENSOR_SEPARATION = 12.65     # TODO cm between the two light sensors
 
-AXLE_TO_FRONT_CM = 17.0     # TODO axle to the frontmost point (funnel tips, paddle, ball)
-AXLE_TO_REAR_CM = 5.0       # TODO axle to the back of the container (the gate)
-BODY_HALF_WIDTH_CM = 8.75   # half the body width (robot is 17.5 cm wide)
-FRONT_HALF_WIDTH_CM = 8.75  # TODO half the width across the funnel tips
-TOUCH_REACH_CM = 19.0       # TODO axle to the tip of the touch rod; must stick out past
+AXLE_TO_FRONT_CM = 19.0     # TODO axle to the frontmost point (funnel tips, paddle, ball)
+AXLE_TO_REAR_CM = 2.7  # TODO axle to the back of the container (the gate)
+BODY_HALF_WIDTH_CM = 7.5   # half the body width (robot is 17.5 cm wide)
+FRONT_HALF_WIDTH_CM = 9.5  # TODO half the width across the funnel tips
+TOUCH_REACH_CM = 21.5          # TODO axle to the tip of the touch rod; must stick out past
                             # the front (the old file's 11 cm can't be right with
                             # the wheels at the back)
 US_SIDE_OFFSET_CM = 9.0     # TODO robot's centre line to the ultrasonic sensor's face
-US_FORWARD_CM = 6.0         # TODO how far the ultrasonic sits ahead of the axle
+US_FORWARD_CM = 7.0         # TODO how far the ultrasonic sits ahead of the axle
 WALL_CLEARANCE_CM = 1.0     # gap to keep from any wall while turning
 END_CLEARANCE_CM = 2.5      # gap left in front when stopping at a dead end
 TILE = 30.48
@@ -154,7 +154,8 @@ TURN_SETTLE_SECONDS = 0.15
 TURN_180_DIRECTION = 1       # preferred 180 direction when both sides are clear
 TURN_STUCK_S = 0.6           # Phase 1: a turn that stops rotating this long hit a wall
 TURN_UNSTICK_CM = 2.0        # how far to back off when a turn gets caught
-TURN_TIMEOUT_S = 8.0
+TURN_TIMEOUT_S = 8.0         # per 90 degrees
+TURN_STARTED_DEG = 5.0       # a turn counts as stuck only after it has started
 
 # Light sensors. TODO: check with RUN_MODE = "test_sensors". The teammate's file
 # had the light ports the other way round (left = 1, right = 4): check which
@@ -436,9 +437,18 @@ def forward_coord(heading, state=None):
 # ===========================================================================
 # Turning geometry for a robot whose drive wheels are at the back
 # ===========================================================================
-def corner_reach():
-    """Distance from the axle to the farthest front corner (funnel tips)."""
+def body_corner_reach():
+    """Distance from the axle to the farthest front corner of the body (funnel tips)."""
     return math.hypot(AXLE_TO_FRONT_CM, FRONT_HALF_WIDTH_CM)
+
+
+def corner_reach():
+    """
+    Farthest point that swings round while turning: the funnel tips or the
+    touch rod, whichever sticks out more. The rod counts as touching a wall
+    in Phase 2 just like the body does.
+    """
+    return max(body_corner_reach(), TOUCH_REACH_CM)
 
 
 def turn_setback():
@@ -459,7 +469,8 @@ def turn_setback():
 
 def end_setback():
     """How far behind a square's centre the axle stops facing a wall (no turn)."""
-    return max(0.0, AXLE_TO_FRONT_CM + END_CLEARANCE_CM - TILE / 2)
+    front = max(AXLE_TO_FRONT_CM, TOUCH_REACH_CM)     # the rod mustn't touch either
+    return max(0.0, front + END_CLEARANCE_CM - TILE / 2)
 
 
 def geometry_report():
@@ -473,12 +484,16 @@ def geometry_report():
         print("WARNING: the robot is too long for clean corner turns in a 30.48 cm street.")
         print("         Need corner reach + front half-width below %.1f cm (now %.1f)."
               % (TILE - 1.0, corner_reach() + max(FRONT_HALF_WIDTH_CM, BODY_HALF_WIDTH_CM)))
-    best_rod = TILE / 2 + s
+    # Ideal rod: touches just as the axle reaches the turning spot worked out
+    # from the body alone.
+    body_close = body_corner_reach() + WALL_CLEARANCE_CM - TILE / 2
+    body_far = TILE / 2 - WALL_CLEARANCE_CM - max(FRONT_HALF_WIDTH_CM, BODY_HALF_WIDTH_CM)
+    best_rod = TILE / 2 + (max(0.0, (body_close + body_far) / 2.0) if body_close > 0 else 0.0)
     print("Touch rod: %.1f cm from the axle; ideal is about %.1f cm (where the robot turns)"
           % (TOUCH_REACH_CM, best_rod))
     if TOUCH_REACH_CM > best_rod + 1.5:
-        print("WARNING: the touch rod is longer than needed: the robot stops too far from the"
-              " wall to turn cleanly and will scrape the side wall after Phase 1 corners.")
+        print("WARNING: the touch rod is longer than needed: it swings into the walls at"
+              " corners. Shorten it to about %.0f cm." % best_rod)
     if TOUCH_REACH_CM < AXLE_TO_FRONT_CM + 0.5:
         print("WARNING: the touch rod (%.1f cm) doesn't reach past the front (%.1f cm):"
               " the body will hit walls before the rod does." % (TOUCH_REACH_CM, AXLE_TO_FRONT_CM))
@@ -785,6 +800,7 @@ def turn_by(angle, abort_if_stuck=False):
     stall = StallBoost()
     progress_at, progress_deg = started, 0.0
     unsticks = 0
+    timeout = TURN_TIMEOUT_S * max(1.0, abs(angle) / 90.0)   # 360s get four times as long
     try:
         powered = False
         while True:
@@ -793,11 +809,19 @@ def turn_by(angle, abort_if_stuck=False):
             if remaining <= lead:
                 break
             now = time.monotonic()
-            if now - started >= TURN_TIMEOUT_S:
+            if now - started >= timeout:
                 print("--> WARNING: turn gave up %.0f deg short" % remaining)
                 return False
+            # "Stuck" only counts once the turn has got going: a slow start is
+            # friction (the stall boost handles it), not a wall.
+            moving = done > TURN_STARTED_DEG
             if done - progress_deg > 1.0:
                 progress_at, progress_deg = now, done
+            elif not moving:
+                # Never got going even with the stall boost: blocked from the start.
+                if abort_if_stuck and now - started > 3 * TURN_STUCK_S:
+                    print("--> Turn blocked from the start")
+                    return False
             elif abort_if_stuck and now - progress_at > TURN_STUCK_S:
                 print("--> Turn blocked after %.0f deg" % done)
                 return False
@@ -810,7 +834,7 @@ def turn_by(angle, abort_if_stuck=False):
                 progress_at = time.monotonic()
             ramp = min(1.0, max(0.0, done) / TURN_RAMP_DEG)
             slow = min(1.0, remaining / TURN_SLOW_DEG)
-            boost = 0 if abort_if_stuck else stall.update()
+            boost = 0 if (abort_if_stuck and moving) else stall.update()
             p = int(round(TURN_MIN_POWER + (TURN_POWER - TURN_MIN_POWER) * min(ramp, slow)
                           + boost))
             left_motor.set_power(sign * p)
@@ -1294,7 +1318,7 @@ def phase1(coords):
     right_flank = step(first_cell, (entry_heading + 90) % 360)
     blocked = {first_cell, left_flank, right_flank}
     leave_origin(entry_cell, blocked)
-    turn_to_heading(entry_heading)
+    turn_safely(entry_heading, blocked)
 
     street, turns, readings = [], [], {}
     exit_cell = None
@@ -1426,7 +1450,7 @@ def street_pass(street_map, walls):
     exit_cell = tuple(street_map["exit_cell"]) if street_map["exit_cell"] else None
 
     go_to_cell(entry_cell, walls | set(street))
-    turn_to_heading(entry_heading)
+    turn_safely(entry_heading, walls | set(street))
     paddle_on()
 
     route = [entry_cell] + street + ([exit_cell] if exit_cell else [])
@@ -1458,6 +1482,11 @@ def deposit(drop_cell, bucket_heading, blocked):
     # If there's a wall on the inward side, turn a little nearer the bucket so
     # the front doesn't hit it when the robot ends up facing it.
     off = 0.0 if side_free(stand, inward, blocked) else turn_setback()
+    if stand == drop_cell and off > 0:
+        # Moving toward the bucket here would put the front ball over the edge.
+        print("--> WARNING: square in front of the drop-off is blocked; the front may"
+              " brush the wall while turning")
+        off = 0.0
     sx, sy = cell_center(stand)
     pivot = (sx + bx * off, sy + by * off)
     if off > 0:
@@ -1494,8 +1523,18 @@ def phase2(street_map, coords):
         while True:
             passes += 1
             print("\n--> Street pass %d" % passes)
-            street_pass(street_map, walls)
-            deposit(drop_cell, bucket_heading, avoid)
+            # A move that times out (robot jammed) shouldn't end the demo:
+            # skip to the next step instead.
+            try:
+                street_pass(street_map, walls)
+            except RuntimeError as e:
+                print("--> WARNING: street pass stopped early (%s)" % e)
+            try:
+                deposit(drop_cell, bucket_heading, avoid)
+            except RuntimeError as e:
+                print("--> WARNING: drop-off stopped early (%s)" % e)
+                stop()
+                close_gate()
             time_left = PHASE_TIME_LIMIT_S - (time.monotonic() - t0)
             if passes >= PHASE2_MAX_PASSES or time_left < SECOND_PASS_MIN_TIME_LEFT_S:
                 break
@@ -1620,6 +1659,7 @@ def calibrate_straight_routine():
     px, py = motion_state()[:2]
     odo = py - START_Y
     print("Odometer forward: %.2f cm (sideways: %+.2f cm)" % (odo, px - START_X))
+    display_paused.set()
     answer = input("Measure how far the axle really moved (cm) and type it, or Enter to skip: ")
     try:
         actual = float(answer)
