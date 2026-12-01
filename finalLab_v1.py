@@ -55,17 +55,18 @@ LEFT_LIGHT_PORT = 4
 # ---------------------------------------------------------------------------
 WHEEL_RADIUS = 2.1          # TODO cm (RUN_MODE = "calibrate_straight" suggests a value)
 RIGHT_WHEEL_SCALE = 1.0
-TRACK_WIDTH = 15         # TODO cm between the centres of the two drive wheels
+TRACK_WIDTH = 15            # TODO cm between the centres of the two drive wheels
 RIGHT_TURN_FACTOR = 1.0     # TODO from RUN_MODE = "calibrate_turn"
 LEFT_TURN_FACTOR = 1.0      # TODO from RUN_MODE = "calibrate_turn"
-SENSOR_OFFSET = 4.7        # TODO cm the light sensors sit ahead of the axle
-SENSOR_SEPARATION = 12.65     # TODO cm between the two light sensors
+SENSOR_OFFSET = 4.7         # TODO cm the light sensors sit ahead of the axle
+SENSOR_SEPARATION = 12.65   # TODO cm between the two light sensors
 
 AXLE_TO_FRONT_CM = 19.0     # TODO axle to the frontmost point (funnel tips, paddle, ball)
-AXLE_TO_REAR_CM = 2.7  # TODO axle to the back of the container (the gate)
-BODY_HALF_WIDTH_CM = 7.5   # half the body width (robot is 17.5 cm wide)
-FRONT_HALF_WIDTH_CM = 9.5  # TODO half the width across the funnel tips
-TOUCH_REACH_CM = 21.5          # TODO axle to the tip of the touch rod; must stick out past
+BALL_FORWARD_CM = 10.0      # TODO axle to the steel ball (the only part that must stay on the table)
+AXLE_TO_REAR_CM = 2.7       # TODO axle to the back of the container (the gate)
+BODY_HALF_WIDTH_CM = 7.5    # half the body width
+FRONT_HALF_WIDTH_CM = 9.5   # TODO half the width across the funnel tips
+TOUCH_REACH_CM = 21.5       # TODO axle to the tip of the touch rod; must stick out past
                             # the front (the old file's 11 cm can't be right with
                             # the wheels at the back)
 US_SIDE_OFFSET_CM = 9.0     # TODO robot's centre line to the ultrasonic sensor's face
@@ -113,6 +114,8 @@ PHASE2_MAX_PASSES = 1        # 2 = go back for a second pass if time allows
 SECOND_PASS_MIN_TIME_LEFT_S = 60.0
 PHASE_TIME_LIMIT_S = 120.0
 TURN_COST = 1.5              # route planner: one 90 deg turn costs this many cells
+NEAR_WALL_COST = 0.3         # route planner: extra cost of a square beside a box
+TURN_NEAR_WALL_COST = 1.5    # route planner: extra cost of turning in a square near a box
 
 # ---------------------------------------------------------------------------
 # Driving (from Lab 4)
@@ -156,6 +159,11 @@ TURN_STUCK_S = 0.6           # Phase 1: a turn that stops rotating this long hit
 TURN_UNSTICK_CM = 2.0        # how far to back off when a turn gets caught
 TURN_TIMEOUT_S = 8.0         # per 90 degrees
 TURN_STARTED_DEG = 5.0       # a turn counts as stuck only after it has started
+ARC_TURNS = "auto"           # corners: "auto" = drive a curve when spinning in place
+                             # can't clear the walls; True / False to force either
+ARC_POWER = 26
+ARC_RATIO_KP = 6.0           # how hard the inner wheel is kept on the curve
+ARC_LEAD_DEG = 2.0
 
 # Light sensors. TODO: check with RUN_MODE = "test_sensors". The teammate's file
 # had the light ports the other way round (left = 1, right = 4): check which
@@ -474,41 +482,98 @@ def end_setback():
 
 
 def geometry_report():
-    s = turn_setback()
-    front_gap = TILE / 2 + s - corner_reach()
-    side_gap = TILE / 2 - s - max(FRONT_HALF_WIDTH_CM, BODY_HALF_WIDTH_CM)
-    print("Geometry: corner reach %.1f cm, corner setback %.1f cm "
-          "-> %.1f cm from the wall ahead, %.1f cm from the side wall after the turn"
-          % (corner_reach(), s, front_gap, side_gap))
-    if min(front_gap, side_gap) < 0.5:
-        print("WARNING: the robot is too long for clean corner turns in a 30.48 cm street.")
-        print("         Need corner reach + front half-width below %.1f cm (now %.1f)."
-              % (TILE - 1.0, corner_reach() + max(FRONT_HALF_WIDTH_CM, BODY_HALF_WIDTH_CM)))
-    # Ideal rod: touches just as the axle reaches the turning spot worked out
-    # from the body alone.
-    body_close = body_corner_reach() + WALL_CLEARANCE_CM - TILE / 2
-    body_far = TILE / 2 - WALL_CLEARANCE_CM - max(FRONT_HALF_WIDTH_CM, BODY_HALF_WIDTH_CM)
-    best_rod = TILE / 2 + (max(0.0, (body_close + body_far) / 2.0) if body_close > 0 else 0.0)
-    print("Touch rod: %.1f cm from the axle; ideal is about %.1f cm (where the robot turns)"
-          % (TOUCH_REACH_CM, best_rod))
-    if TOUCH_REACH_CM > best_rod + 1.5:
-        print("WARNING: the touch rod is longer than needed: it swings into the walls at"
-              " corners. Shorten it to about %.0f cm." % best_rod)
+    plan = turn_plan()
+    for side, name in ((1, "right"), (-1, "left")):
+        p = plan[side]
+        method = "curve" if use_arc(side) else "spin in place"
+        print("Corner turns (%s): spin in place leaves %.1f cm; curve (starts %.1f cm before"
+              " the corner, radius %.1f cm) leaves %.1f cm -> using %s"
+              % (name, p["spin_gap"], p["arc_back"], p["arc_radius"], p["arc_gap"], method))
+        best = p["arc_gap"] if use_arc(side) else p["spin_gap"]
+        if best < 0.5:
+            print("WARNING: %s corner turns will touch the walls (gap %.1f cm). The robot is too"
+                  " big for this street: shorten or narrow the front, or the touch rod." % (name, best))
+    print("Touch rod: %.1f cm from the axle; the front is at %.1f cm"
+          % (TOUCH_REACH_CM, AXLE_TO_FRONT_CM))
     if TOUCH_REACH_CM < AXLE_TO_FRONT_CM + 0.5:
-        print("WARNING: the touch rod (%.1f cm) doesn't reach past the front (%.1f cm):"
-              " the body will hit walls before the rod does." % (TOUCH_REACH_CM, AXLE_TO_FRONT_CM))
-    us_from_wall = TILE / 2 + s - US_FORWARD_CM
-    if not 8.0 <= us_from_wall <= TILE - 8.0:
-        print("WARNING: at a corner the ultrasonic sits %.1f cm from the wall ahead, too"
-              " close to the next square to read the right side reliably." % us_from_wall)
+        print("WARNING: the touch rod doesn't reach past the front: the body will hit walls"
+              " before the rod does.")
+    elif TOUCH_REACH_CM > AXLE_TO_FRONT_CM + 2.5:
+        print("Note: the rod sticks out %.1f cm past the front; about 1 cm is enough, and a"
+              " shorter rod gives more room when turning." % (TOUCH_REACH_CM - AXLE_TO_FRONT_CM))
+    us_from_wall = TOUCH_REACH_CM - US_FORWARD_CM
+    if not 6.0 <= us_from_wall <= TILE - 6.0:
+        print("WARNING: when the rod touches, the ultrasonic is %.1f cm from the wall ahead, too"
+              " near the edge of the corner square to read its right side reliably." % us_from_wall)
     if corner_reach() > TILE / 2 - WALL_CLEARANCE_CM:
         print("Note: the robot can't turn around inside the street, so it reverses out of"
               " dead ends.")
 
 
+# Boxes the robot knows are there, used to check turns for clearance. Street
+# squares are open space, so they are never in here (unlike the planner's
+# "avoid" sets, which also keep the robot out of the street).
+known_walls = set()
+
+_body_points = []
+
+
+def body_points():
+    """Points around the robot's outline (forward, right) from the axle, plus the rod tip."""
+    if not _body_points:
+        f, r = AXLE_TO_FRONT_CM, AXLE_TO_REAR_CM
+        hw, fw = BODY_HALF_WIDTH_CM, FRONT_HALF_WIDTH_CM
+        for k in range(5):
+            t = k / 4.0
+            _body_points.append((f, -fw + 2 * fw * t))          # front edge (funnels)
+            _body_points.append((-r + (f + r) * t, hw))         # right side
+            _body_points.append((-r + (f + r) * t, -hw))        # left side
+            _body_points.append((-r, -hw + 2 * hw * t))         # rear edge
+        _body_points.append((TOUCH_REACH_CM, 0.0))              # touch rod tip
+        if US_SIDE_OFFSET_CM > hw:                              # ultrasonic sticking out on the right
+            _body_points.append((US_FORWARD_CM - 1.5, US_SIDE_OFFSET_CM))
+            _body_points.append((US_FORWARD_CM + 1.5, US_SIDE_OFFSET_CM))
+    return _body_points
+
+
+def clearance_at(px, py, heading, walls):
+    """Smallest gap in cm between the robot at this pose and a known box (negative = overlap)."""
+    near = [c for c in walls
+            if abs((c[0] + 0.5) * TILE - px) < 1.5 * TILE and abs((c[1] + 0.5) * TILE - py) < 1.5 * TILE]
+    if not near:
+        return float("inf")
+    hx, hy = heading_vector(heading)
+    rx, ry = hy, -hx
+    best = float("inf")
+    for f, s in body_points():
+        qx, qy = px + f * hx + s * rx, py + f * hy + s * ry
+        for c in near:
+            x0, y0 = c[0] * TILE, c[1] * TILE
+            dx = max(x0 - qx, 0.0, qx - x0 - TILE)
+            dy = max(y0 - qy, 0.0, qy - y0 - TILE)
+            if dx == 0.0 and dy == 0.0:
+                d = -min(qx - x0, x0 + TILE - qx, qy - y0, y0 + TILE - qy)
+            else:
+                d = math.hypot(dx, dy)
+            best = min(best, d)
+    return best
+
+
+def sweep_clearance(px, py, heading, angle, walls):
+    """Smallest gap to a known box while turning `angle` degrees in place at (px, py)."""
+    n = max(2, int(abs(angle) / 3.0) + 1)
+    return min(clearance_at(px, py, heading + angle * i / (n - 1), walls) for i in range(n))
+
+
 def side_free(cell, heading, blocked):
     nb = step(cell, heading)
     return in_bounds(nb) and nb not in blocked
+
+
+def edge_setback():
+    """How far behind a square's centre the axle stops facing the table edge,
+    so the steel ball stays at least 2 cm from the edge (the body may overhang)."""
+    return max(0.0, BALL_FORWARD_CM + 2.0 - TILE / 2)
 
 
 def leg_stop_point(cell, heading, next_heading, blocked):
@@ -517,7 +582,10 @@ def leg_stop_point(cell, heading, next_heading, blocked):
     ahead = step(cell, heading)
     if in_bounds(ahead) and ahead not in blocked:
         return cx, cy
-    back = end_setback() if next_heading is None else turn_setback()
+    if not in_bounds(ahead):
+        back = edge_setback()
+    else:
+        back = end_setback() if next_heading is None else turn_setback()
     hx, hy = DIRS[grid_heading(heading)]
     return cx - hx * back, cy - hy * back
 
@@ -768,8 +836,12 @@ def reverse_to(target_x, target_y, heading, lane=None):
 
 
 def drive_leg(target_x, target_y, heading, light_correction=True, wall_follow=False):
-    drive_to(target_x, target_y, heading, light_correction=light_correction,
-             wall_follow=wall_follow)
+    """Drive to a point; stops early if the touch rod hits something."""
+    result = drive_to(target_x, target_y, heading, light_correction=light_correction,
+                      wall_follow=wall_follow, stop_check=touch_pressed)
+    if result == "stopped":
+        print("--> Touch rod hit something; stopping this leg here")
+        return
     if SETTLE_AT_TARGET:
         settle_on_target(target_x, target_y, heading)
 
@@ -881,27 +953,262 @@ def turn_to_heading(target_heading):
     turn_by(minimal_turn(target_heading))
 
 
+PIVOT_SEARCH_CM = 8          # how far along its lane the robot may shift to turn clear
+
+
 def turn_safely(target_heading, blocked=frozenset()):
     """
-    Like turn_to_heading, but a 180 swings the front through whichever side
-    is open (the front sweeps well outside the robot's square).
+    Turn in place, checking the robot's whole outline (body, funnels, rod)
+    against the known boxes all the way round. If the turn would hit one, the
+    robot first shifts forward or back along its lane to the nearest spot
+    where the turn is clear. A 180 goes whichever way is clear.
+    `blocked` is only used to keep forward shifts out of squares to avoid.
     """
     err = heading_error(target_heading)
-    if abs(abs(err) - 180.0) >= 1.0:
-        turn_by(err)
+    if abs(err) <= TURN_TOLERANCE_DEG:
         return
-    cell, h = current_cell(), grid_heading(motion_state()[2])
-    right_ok = side_free(cell, h + 90, blocked)
-    left_ok = side_free(cell, h + 270, blocked)
-    if right_ok and left_ok:
-        turn_by(180.0 * TURN_180_DIRECTION)
-    elif right_ok:
-        turn_by(180.0)
-    elif left_ok:
-        turn_by(-180.0)
+    px, py, th = motion_state()[:3]
+    hx, hy = heading_vector(th)
+    if abs(abs(err) - 180.0) < 1.0:
+        angles = [180.0 * TURN_180_DIRECTION, -180.0 * TURN_180_DIRECTION]
     else:
-        print("--> WARNING: turning around with walls on both sides")
-        turn_by(180.0 * TURN_180_DIRECTION)
+        angles = [err]
+    ahead = step(cell_of(px, py), th)
+    can_go_forward = in_bounds(ahead) and ahead not in blocked
+    offsets = [0]
+    for d in range(1, PIVOT_SEARCH_CM + 1):
+        offsets += [-d, d] if can_go_forward else [-d]
+
+    choice, best = None, None
+    for d in offsets:
+        qx, qy = px + d * hx, py + d * hy
+        if d and clearance_at(qx, qy, th, known_walls) < WALL_CLEARANCE_CM:
+            continue
+        for ang in angles:
+            c = sweep_clearance(qx, qy, th, ang, known_walls)
+            if best is None or c > best[0]:
+                best = (c, d, ang, qx, qy)
+            if c >= WALL_CLEARANCE_CM:
+                choice = (c, d, ang, qx, qy)
+                break
+        if choice:
+            break
+    if choice is None and abs(abs(err) - 90.0) < 1.0:
+        # No room to spin: back up along the lane (the way it came) and turn on a curve.
+        side = 1 if err > 0 else -1
+        radius = turn_plan()[side]["arc_radius"]
+        for back in range(0, 31, 2):
+            ax, ay = px - back * hx, py - back * hy
+            if back and clearance_at(ax, ay, th, known_walls) < WALL_CLEARANCE_CM:
+                break
+            g = arc_clearance(ax, ay, th, side, radius, known_walls)
+            if g >= WALL_CLEARANCE_CM and g > best[0]:
+                print("--> No room to spin here; backing up %d cm and turning on a curve" % back)
+                if back:
+                    reverse_to(ax, ay, th)
+                arc_turn(side)
+                turn_by(heading_error(target_heading))
+                return
+    if choice is None:
+        choice = best
+        if best[0] < 0.5:
+            print("--> WARNING: no clear spot for this turn (best gap %.1f cm)" % best[0])
+    _, d, ang, qx, qy = choice
+    if d:
+        print("--> Shifting %+.0f cm along the lane so the turn is clear" % d)
+        settle_on_target(qx, qy, th)
+    turn_by(ang)
+
+
+# ===========================================================================
+# Curved corner turns
+#
+# With the wheels at the back, spinning in place swings the funnels and rod
+# out in a big circle. If that circle can't fit in the street, the robot turns
+# corners the way a car does: it starts the turn earlier and drives a curve.
+# The best start point and curve size are worked out at startup from the
+# robot's measurements, by checking the robot's outline against the walls of
+# a standard corner.
+# ===========================================================================
+_turn_plan = {}
+
+
+def corner_boxes(side):
+    """Boxes around a corner square (0,0): the robot comes up from below heading +y
+    and leaves to the right (side=+1) or left (side=-1)."""
+    street = {(0, 0), (0, -1), (0, -2), (side, 0), (2 * side, 0)}
+    return {(i, j) for i in range(-3, 4) for j in range(-3, 3)} - street
+
+
+def arc_pose(ax, ay, h, side, radius, frac=1.0):
+    """Axle pose after driving `frac` of a 90-degree curve of `radius` from (ax, ay, h)."""
+    rx, ry = heading_vector(h + 90)
+    cx, cy = ax + side * radius * rx, ay + side * radius * ry
+    th = math.radians(90.0 * frac * side)
+    vx, vy = ax - cx, ay - cy
+    return (cx + vx * math.cos(th) + vy * math.sin(th),
+            cy - vx * math.sin(th) + vy * math.cos(th),
+            (h + 90.0 * frac * side) % 360.0)
+
+
+def arc_clearance(ax, ay, h, side, radius, walls, stop_below=-1e9):
+    gap = float("inf")
+    for k in range(31):
+        px, py, hh = arc_pose(ax, ay, h, side, radius, k / 30.0)
+        gap = min(gap, clearance_at(px, py, hh, walls))
+        if gap < stop_below:
+            break
+    return gap
+
+
+def turn_plan():
+    """Best spin-in-place and best curved turn for this robot, for each side."""
+    if _turn_plan:
+        return _turn_plan
+    cx, cy = cell_center((0, 0))
+    for side in (1, -1):
+        walls = corner_boxes(side)
+        spin = max((sweep_clearance(cx, cy - s / 2.0, 0.0, 90.0 * side, walls), s / 2.0)
+                   for s in range(0, 25))
+        best = (-1e9, 0.0, 0.0)
+        for s in range(0, 34, 2):
+            for r in range(0, 34, 2):
+                g = arc_clearance(cx, cy - s, 0.0, side, r, walls, stop_below=best[0])
+                if g > best[0]:
+                    best = (g, float(s), float(r))
+        _, s0, r0 = best
+        for s in [s0 + d / 2.0 for d in range(-4, 5)]:
+            for r in [r0 + d / 2.0 for d in range(-4, 5)]:
+                if s < 0 or r < 0:
+                    continue
+                g = arc_clearance(cx, cy - s, 0.0, side, r, walls, stop_below=best[0])
+                if g > best[0]:
+                    best = (g, s, r)
+        _turn_plan[side] = {"spin_gap": spin[0], "spin_back": spin[1],
+                            "arc_gap": best[0], "arc_back": best[1], "arc_radius": best[2]}
+    return _turn_plan
+
+
+def use_arc(side):
+    if ARC_TURNS in (True, False):
+        return ARC_TURNS
+    p = turn_plan()[side]
+    return p["spin_gap"] < WALL_CLEARANCE_CM and p["arc_gap"] > p["spin_gap"] + 0.3
+
+
+def arc_start(cell, h, side):
+    """Where the axle starts a curved turn out of `cell` (on the lane's centre line)."""
+    back = turn_plan()[side]["arc_back"]
+    cx, cy = cell_center(cell)
+    hx, hy = DIRS[grid_heading(h)]
+    return cx - hx * back, cy - hy * back
+
+
+def corner_method(cell, h, next_h, walls):
+    """
+    How to turn at a corner `cell` from h to next_h: ("arc", start, end, side)
+    or ("spin", turning_spot). Compares spinning in place (where the robot can
+    stop, or a little further back) with a curve, allowing for a couple of cm
+    of driving error, and picks whichever leaves more room.
+    """
+    spot = leg_stop_point(cell, h, next_h, walls)
+    turn = wrap180(next_h - h)
+    side = 1 if turn > 0 else -1
+    if abs(abs(turn) - 90.0) >= 1.0 or ARC_TURNS is False:
+        return ("spin", spot)
+    hx, hy = DIRS[grid_heading(h)]
+    spin_gap = max(sweep_clearance(spot[0] - d * hx, spot[1] - d * hy, h, turn, known_walls)
+                   for d in range(0, PIVOT_SEARCH_CM + 1, 2))
+    if spin_gap >= 3.0 and ARC_TURNS != True:
+        return ("spin", spot)
+    radius = turn_plan()[side]["arc_radius"]
+    rx, ry = DIRS[(grid_heading(h) + 90) % 360]
+    a0x, a0y = arc_start(cell, h, side)
+    best = None
+    for d in range(-6, 7, 2):
+        ax, ay = a0x + d * hx, a0y + d * hy
+        # the start must not be past the stopping spot (wall or table edge ahead)
+        if (ax - spot[0]) * hx + (ay - spot[1]) * hy > 0.5:
+            continue
+        g = min(arc_clearance(ax, ay, h, side, radius, known_walls, stop_below=-5),
+                arc_clearance(ax + 2 * hx, ay + 2 * hy, h, side, radius, known_walls, stop_below=-5),
+                arc_clearance(ax - 1.5 * rx, ay - 1.5 * ry, h, side, radius, known_walls, stop_below=-5),
+                arc_clearance(ax + 1.5 * rx, ay + 1.5 * ry, h, side, radius, known_walls, stop_below=-5))
+        if best is None or g > best[0]:
+            best = (g, ax, ay)
+    if best and (ARC_TURNS == True or best[0] > spin_gap + 0.3):
+        _, ax, ay = best
+        ex, ey, _ = arc_pose(ax, ay, h, side, radius)
+        return ("arc", (ax, ay), (ex, ey), side)
+    return ("spin", spot)
+
+
+def arc_turn(side, direction=1, angle=90.0, abort_if_stuck=False):
+    """
+    Drive a curve until the heading has changed by `angle` degrees (right if
+    side=+1, left if -1). direction=-1 drives the same curve backwards, which
+    undoes a curve driven forwards. Returns the angle actually turned (less
+    than `angle` if abort_if_stuck stopped it against a wall).
+    """
+    radius = turn_plan()[side]["arc_radius"]
+    k = (radius - TRACK_WIDTH / 2.0) / (radius + TRACK_WIDTH / 2.0)   # inner/outer wheel speed
+    s0 = motion_state()
+    started = time.monotonic()
+    progress_at, progress_trav = started, s0[5]
+
+    def wheel_dists():
+        s = motion_state()
+        dl, dr = s[3] - s0[3], s[4] - s0[4]
+        return (dl, dr) if side > 0 else (dr, dl)       # (outer, inner)
+
+    def turned():
+        s = motion_state()
+        return encoder_heading_change(s[3] - s0[3], s[4] - s0[4]) * side * direction
+
+    try:
+        while True:
+            done = turned()
+            if done >= angle - ARC_LEAD_DEG:
+                break
+            now = time.monotonic()
+            trav = motion_state()[5]
+            if trav - progress_trav > STALL_MOVE_CM:
+                progress_at, progress_trav = now, trav
+            elif now - progress_at > TURN_STUCK_S and (done > TURN_STARTED_DEG
+                                                       or now - started > 3 * TURN_STUCK_S):
+                if abort_if_stuck:
+                    print("--> Curve blocked after %.0f deg" % done)
+                    return done
+                if now - progress_at > 4 * TURN_STUCK_S:
+                    print("--> WARNING: curve stuck, finishing the turn in place")
+                    break
+            if now - started > MOTION_TIMEOUT_SECONDS:
+                raise RuntimeError("Curved turn timed out")
+            outer, inner = wheel_dists()
+            err = (k * outer - inner) * direction                # inner wheel lagging = positive
+            slow = min(1.0, (angle - done) / 20.0)
+            p_out = TURN_MIN_POWER + (ARC_POWER - TURN_MIN_POWER) * slow
+            p_in = k * p_out + ARC_RATIO_KP * err
+            p_out, p_in = direction * p_out, direction * max(-p_out, min(p_out, p_in))
+            if side > 0:
+                set_powers(p_out, p_in)
+            else:
+                set_powers(p_in, p_out)
+            time.sleep(LOOP_SECONDS)
+    finally:
+        stop()
+    time.sleep(TURN_SETTLE_SECONDS)
+    rest = (angle - turned()) * side * direction
+    turn_by(rest)                                       # tidy up the last few degrees
+    return angle
+
+
+def drive_along_lane(tx, ty, heading, wall_follow=True):
+    """Forward or backward along the current lane to a point on it."""
+    if leg_errors(tx, ty, heading)[0] >= -POSITION_TOLERANCE_CM:
+        drive_leg(tx, ty, heading, wall_follow=wall_follow)
+    else:
+        reverse_to(tx, ty, heading, lane=(tx, ty) if wall_follow else None)
 
 
 def move_straight(dist_cm, power=CREEP_POWER, timeout=5.0):
@@ -968,7 +1275,7 @@ def travel_to_safest(target_x, target_y):
             leg_end = (prev_x if axis == order[0] else target_x, target_y)
         if abs(rem) <= MIN_LEG_CM:
             continue
-        turn_to_heading(heading)
+        turn_safely(heading)
         drive_leg(leg_end[0], leg_end[1], heading)
 
 
@@ -1055,6 +1362,16 @@ def drop_off_cell(d1, d2):
 # ===========================================================================
 # Route planner (grid cells, avoids known walls, prefers few turns)
 # ===========================================================================
+def near_wall(cell, neighbours):
+    """True if a known box touches this square (4 = sides only, 8 = corners too)."""
+    for dx in (-1, 0, 1):
+        for dy in (-1, 0, 1):
+            if (dx or dy) and (neighbours == 8 or dx == 0 or dy == 0):
+                if (cell[0] + dx, cell[1] + dy) in known_walls:
+                    return True
+    return False
+
+
 def plan_route(start_cell, start_heading, goal_cell, blocked):
     start = (start_cell, grid_heading(start_heading))
     best = {start: 0.0}
@@ -1074,8 +1391,10 @@ def plan_route(start_cell, start_heading, goal_cell, blocked):
         options = []
         ahead = step(cell, h)
         if in_bounds(ahead) and (ahead not in blocked or ahead == goal_cell):
-            options.append(((ahead, h), 1.0))
-        for dh, c in ((90, TURN_COST), (270, TURN_COST), (180, 2 * TURN_COST)):
+            options.append(((ahead, h), 1.0 + (NEAR_WALL_COST if near_wall(ahead, 4) else 0.0)))
+        turn_extra = TURN_NEAR_WALL_COST if near_wall(cell, 8) else 0.0
+        for dh, c in ((90, TURN_COST + turn_extra), (270, TURN_COST + turn_extra),
+                      (180, 2 * (TURN_COST + turn_extra))):
             # The front swings out past the square while turning around, so a
             # 180 needs at least one open side (never inside the street).
             if dh == 180 and not (side_free(cell, h + 90, blocked)
@@ -1124,14 +1443,30 @@ def follow_legs(legs, blocked, at_stop=None, turn_after=True):
     turn_after=False the last leg only stops short enough not to hit it
     (end_setback), for a dead end the robot will reverse out of.
     """
+    walls_here = set(blocked) | known_walls
+    curve_next = None
     for i, (cell, h) in enumerate(legs):
-        turn_safely(h, blocked)
+        if curve_next is not None:
+            arc_turn(curve_next)
+            curve_next = None
+        else:
+            turn_safely(h, blocked)
         if i + 1 < len(legs):
             next_h = legs[i + 1][1]
+            ahead = step(cell, h)
+            corner = not in_bounds(ahead) or ahead in walls_here
+            method = corner_method(cell, h, next_h, walls_here) if corner else None
         else:
             next_h = (h + 90) % 360 if turn_after else None
-        tx, ty = leg_stop_point(cell, h, next_h, blocked)
-        drive_leg(tx, ty, h, wall_follow=True)
+            method = None
+        if method and method[0] == "arc":
+            # Curved corner: stop where the curve starts, which can be in the
+            # square before the corner.
+            drive_along_lane(method[1][0], method[1][1], h)
+            curve_next = method[3]
+        else:
+            tx, ty = leg_stop_point(cell, h, next_h, walls_here)
+            drive_along_lane(tx, ty, h)
         if at_stop is not None:
             at_stop(cell, h)
 
@@ -1148,12 +1483,19 @@ def reverse_out(route, blocked):
     for k in range(len(legs) - 1, -1, -1):
         end_cell, h = legs[k]
         turn_to_heading(h)
+        lane = cell_center(end_cell)
         if k == 0:
             target = cell_center(route[0])
+            reverse_to(target[0], target[1], h, lane=lane)
+            continue
+        prev_cell, prev_h = legs[k - 1]
+        method = corner_method(prev_cell, prev_h, h, set(blocked) | known_walls)
+        if method[0] == "arc":
+            # Back up to where the curve ended, then drive the curve backwards.
+            reverse_to(method[2][0], method[2][1], h, lane=lane)
+            arc_turn(method[3], direction=-1)
         else:
-            prev_cell, prev_h = legs[k - 1]
-            target = leg_stop_point(prev_cell, prev_h, h, blocked)
-        reverse_to(target[0], target[1], h, lane=cell_center(end_cell))
+            reverse_to(method[1][0], method[1][1], h, lane=lane)
 
 
 def origin_cells():
@@ -1180,19 +1522,47 @@ def go_to_cell(goal, blocked):
 
 
 def leave_origin(goal, blocked):
-    """From the origin point to a cell, through the best neighbouring cell."""
+    """
+    The robot starts on a grid corner, between four squares. Get into one of
+    them with a small L-shaped move (along a grid line, turn, into the square),
+    choosing the square and the order of the L so that nothing hits a known
+    box, then plan the rest of the way.
+    """
     heading = motion_state()[2]
     options = []
     for c in origin_cells():
         if not in_bounds(c) or c in blocked:
             continue
-        result = plan_route(c, heading, goal, blocked)
-        if result is not None:
-            cx, cy = cell_center(c)
-            hop = math.hypot(cx - START_X, cy - START_Y) / TILE
-            options.append((result[0] + hop, c))
-    first = min(options)[1] if options else origin_cells()[0]
-    travel_to_safest(*cell_center(first))
+        cx, cy = cell_center(c)
+        for order in ("y", "x"):
+            if order == "y":
+                h1, mid, h2 = (0 if cy > START_Y else 180), (START_X, cy), (90 if cx > START_X else 270)
+            else:
+                h1, mid, h2 = (90 if cx > START_X else 270), (cx, START_Y), (0 if cy > START_Y else 180)
+            # Stop short in the square if the square ahead of it is a box.
+            end = leg_stop_point(c, h2, (h2 + 90) % 360, known_walls)
+            gap = min(sweep_clearance(START_X, START_Y, heading, wrap180(h1 - heading), known_walls),
+                      clearance_at(mid[0], mid[1], h1, known_walls),
+                      sweep_clearance(mid[0], mid[1], h1, wrap180(h2 - h1), known_walls),
+                      clearance_at(end[0], end[1], h2, known_walls))
+            route = plan_route(c, h2, goal, blocked)
+            if route is None:
+                continue
+            cost = (route[0] + TURN_COST * (abs(wrap180(h1 - heading)) / 90.0 + 1) + 1.0
+                    + (0.0 if gap >= WALL_CLEARANCE_CM else 1000.0))
+            options.append((cost, gap, h1, mid, h2, end))
+    if not options:
+        print("--> No route from the origin found; driving an L-shape instead")
+        travel_to_safest(*cell_center(origin_cells()[0]))
+        go_to_cell(goal, blocked)
+        return
+    _, gap, h1, mid, h2, end = min(options, key=lambda o: o[0])
+    if gap < WALL_CLEARANCE_CM:
+        print("--> WARNING: every way out of the origin passes close to a box (gap %.1f cm)" % gap)
+    turn_safely(h1, blocked)
+    drive_leg(mid[0], mid[1], h1)
+    turn_safely(h2, blocked)
+    drive_leg(end[0], end[1], h2)
     go_to_cell(goal, blocked)
 
 
@@ -1317,6 +1687,8 @@ def phase1(coords):
     left_flank = step(first_cell, (entry_heading + 270) % 360)
     right_flank = step(first_cell, (entry_heading + 90) % 360)
     blocked = {first_cell, left_flank, right_flank}
+    known_walls.clear()
+    known_walls.update(c for c in (left_flank, right_flank) if in_bounds(c))
     leave_origin(entry_cell, blocked)
     turn_safely(entry_heading, blocked)
 
@@ -1342,7 +1714,7 @@ def phase1(coords):
         tx, ty = cell_center(nxt)
         hx, hy = DIRS[heading]
         # Next to the table edge, stop short so the front ball stays on the table.
-        reach = overshoot if in_bounds(step(nxt, heading)) else -end_setback()
+        reach = overshoot if in_bounds(step(nxt, heading)) else -edge_setback()
         result = drive_to(tx + hx * reach, ty + hy * reach, heading,
                           stop_check=touch_pressed, wall_follow=True)
 
@@ -1352,32 +1724,52 @@ def phase1(coords):
                 print("--> Dead end at %s" % (here,))
                 complete = dead_end = unturn = True
                 break
-            # Back off to the turning spot (wheels at the back: the front
-            # swings wide, so the axle turns behind the square's centre).
-            # Only ever back up here: if the rod is long enough that the
-            # robot is already behind that spot, it turns where it is.
-            hx, hy = DIRS[heading]
-            cx, cy = cell_center(here)
-            tx, ty = cx - hx * setback, cy - hy * setback
-            if leg_errors(tx, ty, heading)[0] < -POSITION_TOLERANCE_CM:
-                settle_on_target(tx, ty, heading)
+            # Read the right side now, while the ultrasonic is still beside the
+            # corner square (backing up would move it into the square before).
             wall, dist = right_wall(here, heading)
             readings[str(here)] = dist
             if here not in street:
                 street.append(here)
+            ahead_box = step(here, heading)
+            if in_bounds(ahead_box):
+                known_walls.add(ahead_box)
+            if wall and in_bounds(step(here, heading + 90)):
+                known_walls.add(step(here, heading + 90))
             new_heading = (heading + 270) % 360 if wall else (heading + 90) % 360
             print(">>> Wall ahead in %s, right %s (%.0f cm): turning %s"
                   % (here, "wall" if wall else "open", dist, "LEFT" if wall else "RIGHT"))
-            if wall:
-                # Turning left into a dead end jams the front against the left
-                # wall: if the turn stops rotating, it's a dead end.
-                if not turn_by(minimal_turn(new_heading), abort_if_stuck=True):
+            side = -1 if wall else 1
+            hx, hy = DIRS[heading]
+            cx, cy = cell_center(here)
+            if use_arc(side):
+                # Back up to where the curve starts and drive it. A left curve
+                # that jams against a wall means a dead end: drive back out.
+                ax, ay = arc_start(here, heading, side)
+                reverse_to(ax, ay, heading, lane=(cx, cy))
+                done = arc_turn(side, abort_if_stuck=wall)
+                if done < 90.0 - ARC_LEAD_DEG - 0.5:
                     print("--> Dead end at %s (blocked on the left too)" % (here,))
-                    turn_to_heading(heading)
+                    arc_turn(side, direction=-1, angle=done)
                     complete = dead_end = True
                     break
             else:
-                turn_to_heading(new_heading)
+                # Back off to the turning spot (wheels at the back: the front
+                # swings wide, so the axle turns behind the square's centre).
+                # Only ever back up here: if the rod is long enough that the
+                # robot is already behind that spot, it turns where it is.
+                tx, ty = cx - hx * setback, cy - hy * setback
+                if leg_errors(tx, ty, heading)[0] < -POSITION_TOLERANCE_CM:
+                    settle_on_target(tx, ty, heading)
+                if wall:
+                    # Turning left into a dead end jams the front against the left
+                    # wall: if the turn stops rotating, it's a dead end.
+                    if not turn_by(minimal_turn(new_heading), abort_if_stuck=True):
+                        print("--> Dead end at %s (blocked on the left too)" % (here,))
+                        turn_to_heading(heading)
+                        complete = dead_end = True
+                        break
+                else:
+                    turn_to_heading(new_heading)
             turns.append([list(here), heading, new_heading])
             cell, heading, just_turned_in = here, new_heading, here
             continue
@@ -1395,6 +1787,7 @@ def phase1(coords):
         cell = nxt
 
     walls = inferred_walls(street, entry_cell, exit_cell)
+    known_walls.update(walls)
     street_map = {
         "coords": [list(p) for p in coords],
         "entry_cell": list(entry_cell),
@@ -1495,6 +1888,7 @@ def deposit(drop_cell, bucket_heading, blocked):
 
     print("--> At the drop-off: turning so the gate faces the bucket")
     turn_safely(inward, blocked)          # a 180 when it arrives facing the bucket
+    pivot = motion_state()[:2]            # where it really turned (it may have shifted)
     cx, cy = cell_center(drop_cell)
     to_axle = 0.5 * TILE - AXLE_TO_REAR_CM - DROP_EDGE_GAP_CM
     reverse_to(cx + bx * to_axle, cy + by * to_axle, inward)
@@ -1505,7 +1899,7 @@ def deposit(drop_cell, bucket_heading, blocked):
         move_straight(-WIGGLE_CM)
     time.sleep(GATE_OPEN_WAIT_S)
     close_gate()
-    drive_leg(pivot[0], pivot[1], inward)
+    drive_leg(pivot[0], pivot[1], inward, light_correction=False)
     print(">>> Snow deposited")
 
 
@@ -1517,6 +1911,8 @@ def phase2(street_map, coords):
     walls = {tuple(c) for c in street_map["walls"]}
     drop_cell, bucket_heading = drop_off_cell(d1, d2)
     avoid = walls | street               # stay out of the street once it's clean
+    known_walls.clear()
+    known_walls.update(walls)
 
     try:
         passes = 0
