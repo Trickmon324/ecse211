@@ -65,7 +65,7 @@ SENSOR_SEPARATION = 12.65   # TODO cm between the two light sensors
 
 AXLE_TO_FRONT_CM = 19.0     # TODO axle to the frontmost point (funnel tips, paddle, ball)
 BALL_FORWARD_CM = 10.0      # TODO axle to the steel ball (the only part that must stay on the table)
-AXLE_TO_REAR_CM = 2.7       # TODO axle to the back of the container (the gate)
+AXLE_TO_REAR_CM = 0.0       # axle to the back of the container (the gate): it lines up with the wheels
 BODY_HALF_WIDTH_CM = 7.5    # half the body width
 FRONT_HALF_WIDTH_CM = 9.5   # TODO half the width across the funnel tips
 TOUCH_REACH_CM = 21.5       # TODO axle to the tip of the touch rod; must stick out past
@@ -108,13 +108,19 @@ PADDLE_OFF_AFTER_STREET = False   # True = stop the wheel once out of the street
 GATE_POWER = 35
 GATE_OPEN_DEGREES = 90.0     # flip the sign if the gate opens the wrong way
 GATE_TIMEOUT_S = 3.0
-DROP_EDGE_GAP_CM = 2.0      # gap left between the back of the robot and the bucket
+DROP_EDGE_GAP_CM = 1.5      # gap left between the back of the robot and the board edge
+                             # (with the container's back at the wheels, this is also
+                             # how far the wheels stay from the edge)
 WIGGLE_COUNT = 3
 WIGGLE_CM = 2.0
 GATE_OPEN_WAIT_S = 1.0
 PHASE2_MAX_PASSES = 1        # 2 = go back for a second pass if time allows
 SECOND_PASS_MIN_TIME_LEFT_S = 60.0
 PHASE_TIME_LIMIT_S = 120.0
+PHASE2_TURN_LATER_CM = 1.0   # Phase 2 corners: start each turn this much later (closer
+                             # to the wall ahead), giving more room on the inside of the
+                             # turn and less on the outside. Raise it if the inner side
+                             # still comes close to the wall; lower it if the front does.
 TURN_COST = 1.5              # route planner: one 90 deg turn costs this many cells
 NEAR_WALL_COST = 0.3         # route planner: extra cost of a square beside a box
 TURN_NEAR_WALL_COST = 1.5    # route planner: extra cost of turning in a square near a box
@@ -629,6 +635,9 @@ def edge_setback():
     return max(0.0, BALL_FORWARD_CM + 2.0 - TILE / 2)
 
 
+_turn_later = 0.0            # set to PHASE2_TURN_LATER_CM during Phase 2
+
+
 def leg_stop_point(cell, heading, next_heading, blocked):
     """Where the axle stops at the end of a leg into `cell`."""
     cx, cy = cell_center(cell)
@@ -638,7 +647,7 @@ def leg_stop_point(cell, heading, next_heading, blocked):
     if not in_bounds(ahead):
         back = edge_setback()
     else:
-        back = end_setback() if next_heading is None else turn_setback()
+        back = end_setback() if next_heading is None else max(0.0, turn_setback() - _turn_later)
     hx, hy = DIRS[grid_heading(heading)]
     return cx - hx * back, cy - hy * back
 
@@ -883,20 +892,33 @@ def settle_on_target(target_x, target_y, heading):
             stop()
 
 
-def reverse_to(target_x, target_y, heading, lane=None, lane_always=False):
+def reverse_to(target_x, target_y, heading, lane=None, lane_always=False, line_snap=False):
     """
     Back up in a straight line to a point behind the robot while facing
     `heading`. Steers toward the line through the target, like drive_to.
     With `lane` (any point on the street's centre line), it also corrects its
-    sideways position off the right wall as it goes.
+    sideways position off the right wall as it goes. With line_snap, each grid
+    line the light sensors cross resets how far along it is (used for the
+    drop-off, where it has to stop right at the board edge).
     """
     started = time.monotonic()
     base = float(START_POWER)
     stall = StallBoost()
     next_wall_read = 0.0
+    snapped_lines = set()
+    grid_h = grid_heading(heading)
     try:
         while True:
             now = time.monotonic()
+            if line_snap:
+                sensor_fwd = forward_coord(grid_h) + SENSOR_OFFSET
+                line = round(sensor_fwd / TILE) * TILE
+                if (abs(sensor_fwd - line) <= PERP_LINE_TOLERANCE_CM and line not in snapped_lines
+                        and (on_line(left_light) or on_line(right_light))):
+                    set_forward_coord(grid_h, line - SENSOR_OFFSET)
+                    snapped_lines.add(line)
+                    light_stats["squared"] += 1
+                    print("--> Line at %.1f cm while reversing: distance corrected" % abs(line))
             if lane is not None and WALL_FOLLOW and now >= next_wall_read:
                 wall_follow_update(lane[0], lane[1], heading, always=lane_always)
                 next_wall_read = now + WALL_FOLLOW_PERIOD_S
@@ -1222,6 +1244,7 @@ def corner_method(cell, h, next_h, walls):
             best = (g, ax, ay)
     if best and (ARC_TURNS == True or best[0] > spin_gap + 0.3):
         _, ax, ay = best
+        ax, ay = ax + _turn_later * hx, ay + _turn_later * hy
         ex, ey, _ = arc_pose(ax, ay, h, side, radius)
         return ("arc", (ax, ay), (ex, ey), side)
     return ("spin", spot)
@@ -1976,7 +1999,7 @@ def deposit(drop_cell, bucket_heading, blocked):
     pivot = motion_state()[:2]            # where it really turned (it may have shifted)
     cx, cy = cell_center(drop_cell)
     to_axle = 0.5 * TILE - AXLE_TO_REAR_CM - DROP_EDGE_GAP_CM
-    reverse_to(cx + bx * to_axle, cy + by * to_axle, inward)
+    reverse_to(cx + bx * to_axle, cy + by * to_axle, inward, line_snap=True)
 
     open_gate()
     for _ in range(WIGGLE_COUNT):
@@ -1998,6 +2021,8 @@ def phase2(street_map, coords):
     avoid = walls | street               # stay out of the street once it's clean
     known_walls.clear()
     known_walls.update(walls)
+    global _turn_later
+    _turn_later = PHASE2_TURN_LATER_CM
 
     try:
         passes = 0
@@ -2022,6 +2047,7 @@ def phase2(street_map, coords):
         return_to_origin(avoid, walls)
     finally:
         paddle_off()
+        _turn_later = 0.0
     print("Phase 2 time: %.1f s" % (time.monotonic() - t0))
     print_light_stats("Phase 2")
 
