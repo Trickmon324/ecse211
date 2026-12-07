@@ -54,7 +54,9 @@ LEFT_LIGHT_PORT = 4
 # All body measurements below are taken from the axle.
 # ---------------------------------------------------------------------------
 WHEEL_RADIUS = 2.1          # TODO cm (RUN_MODE = "calibrate_straight" suggests a value)
-RIGHT_WHEEL_SCALE = 1.0
+RIGHT_WHEEL_SCALE = 1.0     # distance correction for a wheel of a different size (odometry only)
+LEFT_POWER_FACTOR = 1.0     # motor strength: every power sent to the left motor is multiplied
+RIGHT_POWER_FACTOR = 1.0    # by this (e.g. 0.95 to tone down a stronger right motor)
 TRACK_WIDTH = 15            # TODO cm between the centres of the two drive wheels
 RIGHT_TURN_FACTOR = 1.0     # TODO from RUN_MODE = "calibrate_turn"
 LEFT_TURN_FACTOR = 1.0      # TODO from RUN_MODE = "calibrate_turn"
@@ -198,6 +200,21 @@ DISPLAY_POSITION = True
 # ---------------------------------------------------------------------------
 left_motor = Motor(LEFT_MOTOR_PORT)
 right_motor = Motor(RIGHT_MOTOR_PORT)
+
+
+def _apply_power_factor(motor, factor):
+    """Scale every power sent to this drive motor (balances a stronger motor)."""
+    if factor == 1.0:
+        return
+    raw_set_power = motor.set_power
+
+    def set_power(power):
+        raw_set_power(int(round(max(-100, min(100, power * factor)))))
+    motor.set_power = set_power
+
+
+_apply_power_factor(left_motor, LEFT_POWER_FACTOR)
+_apply_power_factor(right_motor, RIGHT_POWER_FACTOR)
 paddle_motor = Motor(PADDLE_MOTOR_PORT)
 gate_motor = Motor(GATE_MOTOR_PORT)
 right_light = EV3ColorSensor(RIGHT_LIGHT_PORT)
@@ -690,13 +707,21 @@ def snap_to_line(target_heading, line_coord, pivot_deg, leg_distance):
     return drift
 
 
-def wall_follow_update(target_x, target_y, heading):
+def wall_follow_update(target_x, target_y, heading, always=False):
     """
     One ultrasonic reading while driving down the middle of a row of cells.
     Any box on the right has its face half a tile from the lane's centre line,
-    so the reading tells us how far the robot sits from that line.
+    so the reading tells us how far the robot sits from that line. Outside the
+    street that's only trusted where a known box is on the right (otherwise
+    the sensor may be seeing the end of a row of boxes at an angle);
+    always=True is for mapping, where the street's right wall is always there.
     """
     global x, y
+    if not always:
+        px, py, th = motion_state()[:3]
+        right_cell = step(cell_of(px, py), grid_heading(th) + 90)
+        if right_cell not in known_walls:
+            return
     d = ultrasonic.get_cm()
     if d is None or d <= 0 or d >= US_WALL_CM:
         return
@@ -738,14 +763,15 @@ def drive_to(target_x, target_y, heading, light_correction=True, stop_check=None
     align = None
     watch = None                         # darkest readings while passing a grid line
     next_wall_read = 0.0
-    wall_follow = wall_follow and WALL_FOLLOW and grid_heading(heading) == int(round(heading)) % 360
+    if not (WALL_FOLLOW and grid_heading(heading) == int(round(heading)) % 360):
+        wall_follow = False
     stall = StallBoost()
 
     try:
         while True:
             now = time.monotonic()
             if wall_follow and align is None and now >= next_wall_read:
-                wall_follow_update(target_x, target_y, heading)
+                wall_follow_update(target_x, target_y, heading, always=(wall_follow == "always"))
                 next_wall_read = now + WALL_FOLLOW_PERIOD_S
             state = motion_state()
 
@@ -857,7 +883,7 @@ def settle_on_target(target_x, target_y, heading):
             stop()
 
 
-def reverse_to(target_x, target_y, heading, lane=None):
+def reverse_to(target_x, target_y, heading, lane=None, lane_always=False):
     """
     Back up in a straight line to a point behind the robot while facing
     `heading`. Steers toward the line through the target, like drive_to.
@@ -872,7 +898,7 @@ def reverse_to(target_x, target_y, heading, lane=None):
         while True:
             now = time.monotonic()
             if lane is not None and WALL_FOLLOW and now >= next_wall_read:
-                wall_follow_update(lane[0], lane[1], heading)
+                wall_follow_update(lane[0], lane[1], heading, always=lane_always)
                 next_wall_read = now + WALL_FOLLOW_PERIOD_S
             along, lateral = leg_errors(target_x, target_y, heading)
             if along >= 0:
@@ -1774,7 +1800,7 @@ def phase1(coords):
         # Next to the table edge, stop short so the front ball stays on the table.
         reach = overshoot if in_bounds(step(nxt, heading)) else -edge_setback()
         result = drive_to(tx + hx * reach, ty + hy * reach, heading,
-                          stop_check=touch_pressed, wall_follow=True)
+                          stop_check=touch_pressed, wall_follow="always")
 
         if result == "stopped":
             here = wall_cell_from_touch(heading, nxt)
@@ -1803,7 +1829,7 @@ def phase1(coords):
                 # Back up to where the curve starts and drive it. A left curve
                 # that jams against a wall means a dead end: drive back out.
                 ax, ay = arc_start(here, heading, side)
-                reverse_to(ax, ay, heading, lane=(cx, cy))
+                reverse_to(ax, ay, heading, lane=(cx, cy), lane_always=True)
                 done = arc_turn(side, abort_if_stuck=wall)
                 if done < 90.0 - ARC_LEAD_DEG - 0.5:
                     print("--> Dead end at %s (blocked on the left too)" % (here,))
