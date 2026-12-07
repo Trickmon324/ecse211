@@ -2,8 +2,9 @@
 """
 ECSE 211 Final Project: snow removal robot.
 
-Phase 1 maps the street with the front touch sensor and the right-facing
-ultrasonic sensor. Phase 2 drives the mapped street with the paddle wheel on,
+Phase 1 maps the street one square at a time with a single front-facing
+ultrasonic sensor: it measures the wall ahead, and turns to look left and right
+to find the turns and the end of the street. Phase 2 drives the mapped street with the paddle wheel on,
 drops the snow at the drop-off through the rear gate, and returns to the origin.
 
 Run:  python3 project.py              (asks for s1, s2, d1, d2)
@@ -17,7 +18,7 @@ import math
 import sys
 import time
 from threading import Thread, Lock, Event
-from utils.brick import (Motor, EV3ColorSensor, EV3UltrasonicSensor, TouchSensor,
+from utils.brick import (Motor, EV3ColorSensor, EV3UltrasonicSensor,
                          wait_ready_sensors, reset_brick)
 
 # ---------------------------------------------------------------------------
@@ -26,7 +27,7 @@ from utils.brick import (Motor, EV3ColorSensor, EV3UltrasonicSensor, TouchSensor
 # "full"          Phase 1, pause, Phase 2 (the demo)
 # "phase1"        Phase 1 only (saves the map to MAP_FILE)
 # "phase2"        Phase 2 only, using the map saved in MAP_FILE
-# "test_sensors"  Print touch, ultrasonic and light readings
+# "test_sensors"  Print ultrasonic and light readings
 # "test_gate"     Open and close the rear gate on Enter
 # "test_paddle"   Spin the paddle wheel until Enter
 # "calibrate_turn", "calibrate_straight", "float"   Same as Lab 4
@@ -41,8 +42,7 @@ RIGHT_MOTOR_PORT = "B"
 LEFT_MOTOR_PORT = "C"
 GATE_MOTOR_PORT = "D"
 RIGHT_LIGHT_PORT = 1
-TOUCH_PORT = 2
-ULTRASONIC_PORT = 3
+ULTRASONIC_PORT = 3          # facing forward, on the robot's centre line
 LEFT_LIGHT_PORT = 4
 
 # ---------------------------------------------------------------------------
@@ -66,11 +66,7 @@ BALL_FORWARD_CM = 10.0      # TODO axle to the steel ball (the only part that mu
 AXLE_TO_REAR_CM = 2.7       # TODO axle to the back of the container (the gate)
 BODY_HALF_WIDTH_CM = 7.5    # half the body width
 FRONT_HALF_WIDTH_CM = 9.5   # TODO half the width across the funnel tips
-TOUCH_REACH_CM = 21.5       # TODO axle to the tip of the touch rod; must stick out past
-                            # the front (the old file's 11 cm can't be right with
-                            # the wheels at the back)
-US_SIDE_OFFSET_CM = 9.0     # TODO robot's centre line to the ultrasonic sensor's face
-US_FORWARD_CM = 7.0         # TODO how far the ultrasonic sits ahead of the axle
+US_FORWARD_CM = 15.0        # TODO axle to the face of the front ultrasonic sensor
 WALL_CLEARANCE_CM = 1.0     # gap to keep from any wall while turning
 END_CLEARANCE_CM = 2.5      # gap left in front when stopping at a dead end
 TILE = 30.48
@@ -87,14 +83,12 @@ MAP_MIN_Y, MAP_MAX_Y = -1, 4
 # Street mapping (Phase 1)
 # ---------------------------------------------------------------------------
 STREET_ENTRY_HEADING = None  # None = work it out; or force 0/90/180/270
-US_WALL_CM = 18.0            # ultrasonic reading below this = wall on the right
-US_SAMPLES = 5
-US_LATERAL_CORRECTION = True # use the right wall to correct sideways drift
-US_SNAP_MAX_CM = 3.0
-WALL_FOLLOW = True           # keep correcting sideways position off the right wall while driving
-WALL_FOLLOW_PERIOD_S = 0.1
-WALL_FOLLOW_GAIN = 0.3       # how much of each reading's correction to apply (0 to 1)
-TOUCH_MARGIN_CM = 2.0        # extra distance driven past a cell centre to feel for a wall
+US_SAMPLES = 5               # readings per measurement (the median is used)
+US_MAX_CM = 120.0            # readings beyond this count as "nothing there"
+WALL_SNAP_MAX_CM = 4.0       # largest position correction taken from one wall reading
+LOOK_LEFT_ON_STRAIGHTS = False   # also look left on straight squares (slower; corners
+                                 # always look both ways)
+FRONT_STOP_CM = 3.0          # any drive stops if the ultrasonic reads closer than this
 MAX_STREET_CELLS = 40
 PHASE1_STOP_MAPPING_AT_S = 85.0   # stop mapping and head home after this long
 
@@ -201,7 +195,6 @@ paddle_motor = Motor(PADDLE_MOTOR_PORT)
 gate_motor = Motor(GATE_MOTOR_PORT)
 right_light = EV3ColorSensor(RIGHT_LIGHT_PORT)
 left_light = EV3ColorSensor(LEFT_LIGHT_PORT)
-touch = TouchSensor(TOUCH_PORT)
 ultrasonic = EV3UltrasonicSensor(ULTRASONIC_PORT)
 wait_ready_sensors(True)
 
@@ -341,17 +334,10 @@ line_gate = LineGate()
 
 
 # ===========================================================================
-# Touch and ultrasonic sensors
+# Front ultrasonic sensor
 # ===========================================================================
-def touch_pressed():
-    try:
-        return bool(touch.is_pressed())
-    except Exception:
-        return False
-
-
-def read_right_distance():
-    """Median of a few ultrasonic readings, in cm (255 = nothing seen)."""
+def front_distance():
+    """Median of a few front ultrasonic readings, in cm (255 = nothing seen)."""
     readings = []
     for _ in range(US_SAMPLES):
         value = ultrasonic.get_cm()
@@ -362,6 +348,26 @@ def read_right_distance():
         return 255.0
     readings.sort()
     return readings[len(readings) // 2]
+
+
+_front_check = {"t": 0.0, "close": 0}
+
+
+def front_too_close():
+    """Safety stop for drives: True once two readings in a row are under FRONT_STOP_CM."""
+    now = time.monotonic()
+    if now - _front_check["t"] < 0.05:
+        return _front_check["close"] >= 2
+    _front_check["t"] = now
+    try:
+        d = ultrasonic.get_cm()
+    except Exception:
+        d = None
+    if d is not None and 0 < d < FRONT_STOP_CM:
+        _front_check["close"] += 1
+    else:
+        _front_check["close"] = 0
+    return _front_check["close"] >= 2
 
 
 # ===========================================================================
@@ -451,12 +457,8 @@ def body_corner_reach():
 
 
 def corner_reach():
-    """
-    Farthest point that swings round while turning: the funnel tips or the
-    touch rod, whichever sticks out more. The rod counts as touching a wall
-    in Phase 2 just like the body does.
-    """
-    return max(body_corner_reach(), TOUCH_REACH_CM)
+    """Farthest point that swings round while turning (the funnel tips)."""
+    return body_corner_reach()
 
 
 def turn_setback():
@@ -477,8 +479,7 @@ def turn_setback():
 
 def end_setback():
     """How far behind a square's centre the axle stops facing a wall (no turn)."""
-    front = max(AXLE_TO_FRONT_CM, TOUCH_REACH_CM)     # the rod mustn't touch either
-    return max(0.0, front + END_CLEARANCE_CM - TILE / 2)
+    return max(0.0, AXLE_TO_FRONT_CM + END_CLEARANCE_CM - TILE / 2)
 
 
 def geometry_report():
@@ -492,22 +493,15 @@ def geometry_report():
         best = p["arc_gap"] if use_arc(side) else p["spin_gap"]
         if best < 0.5:
             print("WARNING: %s corner turns will touch the walls (gap %.1f cm). The robot is too"
-                  " big for this street: shorten or narrow the front, or the touch rod." % (name, best))
-    print("Touch rod: %.1f cm from the axle; the front is at %.1f cm"
-          % (TOUCH_REACH_CM, AXLE_TO_FRONT_CM))
-    if TOUCH_REACH_CM < AXLE_TO_FRONT_CM + 0.5:
-        print("WARNING: the touch rod doesn't reach past the front: the body will hit walls"
-              " before the rod does.")
-    elif TOUCH_REACH_CM > AXLE_TO_FRONT_CM + 2.5:
-        print("Note: the rod sticks out %.1f cm past the front; about 1 cm is enough, and a"
-              " shorter rod gives more room when turning." % (TOUCH_REACH_CM - AXLE_TO_FRONT_CM))
-    us_from_wall = TOUCH_REACH_CM - US_FORWARD_CM
-    if not 6.0 <= us_from_wall <= TILE - 6.0:
-        print("WARNING: when the rod touches, the ultrasonic is %.1f cm from the wall ahead, too"
-              " near the edge of the corner square to read its right side reliably." % us_from_wall)
+                  " big for this street: shorten or narrow the front." % (name, best))
+    side_gap = TILE / 2 - US_FORWARD_CM
+    if side_gap < 4.0:
+        print("WARNING: facing a side wall from the middle of a square, the ultrasonic would be"
+              " %.1f cm from it; it needs about 4 cm to read reliably." % side_gap)
     if corner_reach() > TILE / 2 - WALL_CLEARANCE_CM:
-        print("Note: the robot can't turn around inside the street, so it reverses out of"
-              " dead ends.")
+        print("WARNING: the front swings out %.1f cm when turning, more than the %.1f cm to a"
+              " side wall: turning to look sideways in the street will hit the walls."
+              % (corner_reach(), TILE / 2))
 
 
 # Boxes the robot knows are there, used to check turns for clearance. Street
@@ -519,7 +513,7 @@ _body_points = []
 
 
 def body_points():
-    """Points around the robot's outline (forward, right) from the axle, plus the rod tip."""
+    """Points around the robot's outline (forward, right) from the axle."""
     if not _body_points:
         f, r = AXLE_TO_FRONT_CM, AXLE_TO_REAR_CM
         hw, fw = BODY_HALF_WIDTH_CM, FRONT_HALF_WIDTH_CM
@@ -529,10 +523,6 @@ def body_points():
             _body_points.append((-r + (f + r) * t, hw))         # right side
             _body_points.append((-r + (f + r) * t, -hw))        # left side
             _body_points.append((-r, -hw + 2 * hw * t))         # rear edge
-        _body_points.append((TOUCH_REACH_CM, 0.0))              # touch rod tip
-        if US_SIDE_OFFSET_CM > hw:                              # ultrasonic sticking out on the right
-            _body_points.append((US_FORWARD_CM - 1.5, US_SIDE_OFFSET_CM))
-            _body_points.append((US_FORWARD_CM + 1.5, US_SIDE_OFFSET_CM))
     return _body_points
 
 
@@ -591,7 +581,7 @@ def leg_stop_point(cell, heading, next_heading, blocked):
 
 
 # ===========================================================================
-# Motion (Lab 4, with a stop check for the touch sensor)
+# Motion (Lab 4, with a front ultrasonic safety stop)
 # ===========================================================================
 def stop():
     left_motor.set_power(0)
@@ -654,36 +644,11 @@ def snap_to_line(target_heading, line_coord, pivot_deg, leg_distance):
     return drift
 
 
-def wall_follow_update(target_x, target_y, heading):
-    """
-    One ultrasonic reading while driving down the middle of a row of cells.
-    Any box on the right has its face half a tile from the lane's centre line,
-    so the reading tells us how far the robot sits from that line.
-    """
-    global x, y
-    d = ultrasonic.get_cm()
-    if d is None or d <= 0 or d >= US_WALL_CM:
-        return
-    offset_right = 0.5 * TILE - (d + US_SIDE_OFFSET_CM)
-    rx, ry = DIRS[(grid_heading(heading) + 90) % 360]
-    with odo_lock:
-        if rx != 0:
-            measured = target_x + rx * offset_right
-            if abs(measured - x) <= US_SNAP_MAX_CM * 2:
-                x += WALL_FOLLOW_GAIN * (measured - x)
-        else:
-            measured = target_y + ry * offset_right
-            if abs(measured - y) <= US_SNAP_MAX_CM * 2:
-                y += WALL_FOLLOW_GAIN * (measured - y)
-
-
-def drive_to(target_x, target_y, heading, light_correction=True, stop_check=None,
-             wall_follow=False):
+def drive_to(target_x, target_y, heading, light_correction=True, stop_check=None):
     """
     Drive straight to a point. Returns "arrived", or "stopped" if stop_check()
     returned True on the way. Looks for a perpendicular grid line whenever the
-    light sensors should be near one, and squares up on it (Lab 4). With
-    wall_follow, the target must be a cell centre (lane centre line).
+    light sensors should be near one, and squares up on it (Lab 4).
     """
     heading %= 360.0
     h_int = int(round(heading)) % 360
@@ -700,16 +665,11 @@ def drive_to(target_x, target_y, heading, light_correction=True, stop_check=None
     segment_start_fwd = fwd(state)
     current_base_power = float(START_POWER)
     align = None
-    next_wall_read = 0.0
-    wall_follow = wall_follow and WALL_FOLLOW and grid_heading(heading) == int(round(heading)) % 360
     stall = StallBoost()
 
     try:
         while True:
             now = time.monotonic()
-            if wall_follow and align is None and now >= next_wall_read:
-                wall_follow_update(target_x, target_y, heading)
-                next_wall_read = now + WALL_FOLLOW_PERIOD_S
             state = motion_state()
 
             if stop_check is not None and stop_check():
@@ -782,7 +742,7 @@ def settle_on_target(target_x, target_y, heading):
         if abs(along) <= POSITION_TOLERANCE_CM:
             return
         direction = 1 if along > 0 else -1
-        if direction > 0 and touch_pressed():
+        if direction > 0 and front_too_close():
             return                       # never creep forward into a wall
         started = time.monotonic()
         stall = StallBoost()
@@ -790,7 +750,7 @@ def settle_on_target(target_x, target_y, heading):
             while time.monotonic() - started < 1.5:
                 if leg_errors(target_x, target_y, heading)[0] * direction <= 0:
                     break
-                if direction > 0 and touch_pressed():
+                if direction > 0 and front_too_close():
                     break
                 p = direction * (CREEP_POWER + stall.update())
                 set_powers(p, p)
@@ -799,23 +759,16 @@ def settle_on_target(target_x, target_y, heading):
             stop()
 
 
-def reverse_to(target_x, target_y, heading, lane=None):
+def reverse_to(target_x, target_y, heading):
     """
     Back up in a straight line to a point behind the robot while facing
     `heading`. Steers toward the line through the target, like drive_to.
-    With `lane` (any point on the street's centre line), it also corrects its
-    sideways position off the right wall as it goes.
     """
     started = time.monotonic()
     base = float(START_POWER)
     stall = StallBoost()
-    next_wall_read = 0.0
     try:
         while True:
-            now = time.monotonic()
-            if lane is not None and WALL_FOLLOW and now >= next_wall_read:
-                wall_follow_update(lane[0], lane[1], heading)
-                next_wall_read = now + WALL_FOLLOW_PERIOD_S
             along, lateral = leg_errors(target_x, target_y, heading)
             if along >= 0:
                 break
@@ -835,12 +788,12 @@ def reverse_to(target_x, target_y, heading, lane=None):
         settle_on_target(target_x, target_y, heading)
 
 
-def drive_leg(target_x, target_y, heading, light_correction=True, wall_follow=False):
-    """Drive to a point; stops early if the touch rod hits something."""
+def drive_leg(target_x, target_y, heading, light_correction=True):
+    """Drive to a point; stops early if something is right in front of the ultrasonic."""
     result = drive_to(target_x, target_y, heading, light_correction=light_correction,
-                      wall_follow=wall_follow, stop_check=touch_pressed)
+                      stop_check=front_too_close)
     if result == "stopped":
-        print("--> Touch rod hit something; stopping this leg here")
+        print("--> Something right in front of the robot; stopping this leg here")
         return
     if SETTLE_AT_TARGET:
         settle_on_target(target_x, target_y, heading)
@@ -958,7 +911,7 @@ PIVOT_SEARCH_CM = 8          # how far along its lane the robot may shift to tur
 
 def turn_safely(target_heading, blocked=frozenset()):
     """
-    Turn in place, checking the robot's whole outline (body, funnels, rod)
+    Turn in place, checking the robot's whole outline (body and funnels)
     against the known boxes all the way round. If the turn would hit one, the
     robot first shifts forward or back along its lane to the nearest spot
     where the turn is clear. A 180 goes whichever way is clear.
@@ -1023,7 +976,7 @@ def turn_safely(target_heading, blocked=frozenset()):
 # ===========================================================================
 # Curved corner turns
 #
-# With the wheels at the back, spinning in place swings the funnels and rod
+# With the wheels at the back, spinning in place swings the funnels
 # out in a big circle. If that circle can't fit in the street, the robot turns
 # corners the way a car does: it starts the turn earlier and drives a curve.
 # The best start point and curve size are worked out at startup from the
@@ -1203,12 +1156,12 @@ def arc_turn(side, direction=1, angle=90.0, abort_if_stuck=False):
     return angle
 
 
-def drive_along_lane(tx, ty, heading, wall_follow=True):
+def drive_along_lane(tx, ty, heading):
     """Forward or backward along the current lane to a point on it."""
     if leg_errors(tx, ty, heading)[0] >= -POSITION_TOLERANCE_CM:
-        drive_leg(tx, ty, heading, wall_follow=wall_follow)
+        drive_leg(tx, ty, heading)
     else:
-        reverse_to(tx, ty, heading, lane=(tx, ty) if wall_follow else None)
+        reverse_to(tx, ty, heading)
 
 
 def move_straight(dist_cm, power=CREEP_POWER, timeout=5.0):
@@ -1436,7 +1389,7 @@ def cells_to_legs(cells):
     return legs
 
 
-def follow_legs(legs, blocked, at_stop=None, turn_after=True):
+def follow_legs(legs, blocked, turn_after=True):
     """
     Drive a list of straight legs. A leg that ends facing a wall stops short
     (turn_setback) so the front never hits it while turning. With
@@ -1462,13 +1415,16 @@ def follow_legs(legs, blocked, at_stop=None, turn_after=True):
         if method and method[0] == "arc":
             # Curved corner: stop where the curve starts, which can be in the
             # square before the corner.
-            drive_along_lane(method[1][0], method[1][1], h)
+            tx, ty = method[1]
             curve_next = method[3]
         else:
             tx, ty = leg_stop_point(cell, h, next_h, walls_here)
-            drive_along_lane(tx, ty, h)
-        if at_stop is not None:
-            at_stop(cell, h)
+        drive_along_lane(tx, ty, h)
+        ahead = step(cell, h)
+        if in_bounds(ahead) and ahead in known_walls:
+            # Facing a known box: correct the position from its distance and settle again.
+            snap_to_wall(cell, h)
+            settle_on_target(tx, ty, h)
 
 
 def reverse_out(route, blocked):
@@ -1483,19 +1439,18 @@ def reverse_out(route, blocked):
     for k in range(len(legs) - 1, -1, -1):
         end_cell, h = legs[k]
         turn_to_heading(h)
-        lane = cell_center(end_cell)
         if k == 0:
             target = cell_center(route[0])
-            reverse_to(target[0], target[1], h, lane=lane)
+            reverse_to(target[0], target[1], h)
             continue
         prev_cell, prev_h = legs[k - 1]
         method = corner_method(prev_cell, prev_h, h, set(blocked) | known_walls)
         if method[0] == "arc":
             # Back up to where the curve ended, then drive the curve backwards.
-            reverse_to(method[2][0], method[2][1], h, lane=lane)
+            reverse_to(method[2][0], method[2][1], h)
             arc_turn(method[3], direction=-1)
         else:
-            reverse_to(method[1][0], method[1][1], h, lane=lane)
+            reverse_to(method[1][0], method[1][1], h)
 
 
 def origin_cells():
@@ -1592,45 +1547,56 @@ def return_to_origin(blocked, fallback_blocked=None):
 
 
 # ===========================================================================
-# Wall sensing in the street
+# Wall readings with the front ultrasonic
 # ===========================================================================
-def right_wall(cell, heading, snap=True):
-    """True if the ultrasonic sees a wall on the right. Corrects sideways drift."""
-    global x, y
-    dist = read_right_distance()
-    wall = dist < US_WALL_CM
-    if wall and snap and US_LATERAL_CORRECTION:
-        h = grid_heading(heading)
-        right = (h + 90) % 360
-        rx, ry = DIRS[right]
-        cx, cy = cell_center(cell)
-        # The wall face is half a tile to the right of the cell centre.
-        axle_side = 0.5 * TILE - (dist + US_SIDE_OFFSET_CM)
-        target_x, target_y = cx + rx * axle_side, cy + ry * axle_side
-        with odo_lock:
-            update_odometer_locked()
-            if rx != 0:
-                if abs(target_x - x) <= US_SNAP_MAX_CM:
-                    x = target_x
-            elif abs(target_y - y) <= US_SNAP_MAX_CM:
-                y = target_y
-    return wall, dist
+def edge_ahead(cell, heading):
+    """Position, along `heading`, of the far side of `cell` (where a wall ahead would be)."""
+    return forward_coord(heading, cell_center(cell)) + TILE / 2
 
 
-def wall_cell_from_touch(heading, cell_hint):
-    """Snap position from the touch rod and return the cell the robot is in."""
-    h = grid_heading(heading)
-    tip = forward_coord(h) + TOUCH_REACH_CM
-    edge = round(tip / TILE) * TILE              # wall face lies on a grid line
-    set_forward_coord(h, edge - TOUCH_REACH_CM)
-    center_fwd = edge - 0.5 * TILE
-    hx, hy = DIRS[h]
-    cx, cy = cell_center(cell_hint)
-    if hx != 0:
-        cx = center_fwd * hx
-    else:
-        cy = center_fwd * hy
-    return cell_of(cx, cy)
+def snap_to_wall(cell, heading, d=None):
+    """
+    The robot faces `heading` with a wall at the far side of `cell`: correct
+    its position along that direction from the ultrasonic reading.
+    """
+    d = front_distance() if d is None else d
+    if d >= US_MAX_CM:
+        return
+    measured = edge_ahead(cell, heading) - US_FORWARD_CM - d
+    if abs(measured - forward_coord(heading)) <= WALL_SNAP_MAX_CM:
+        set_forward_coord(heading, measured)
+
+
+def wall_ahead_in(cell, heading):
+    """
+    Read the ultrasonic and say where the nearest wall ahead is:
+    "here" (at the far side of `cell`), "next" (one square further), or None.
+    """
+    d = front_distance()
+    if d >= US_MAX_CM:
+        return None, d
+    wall = forward_coord(heading) + US_FORWARD_CM + d
+    edge = edge_ahead(cell, heading)
+    if wall < edge + TILE / 2:
+        return "here", d
+    if wall < edge + 1.5 * TILE:
+        return "next", d
+    return None, d
+
+
+def look(cell, heading):
+    """
+    Turn to face `heading` from the middle of `cell` and check for a wall at
+    that side of the square. Returns (wall, reading). A wall also corrects
+    the robot's position in that direction.
+    """
+    turn_to_heading(heading)
+    d = front_distance()
+    to_edge = edge_ahead(cell, heading) - forward_coord(heading)
+    wall = d < US_MAX_CM and d + US_FORWARD_CM < to_edge + TILE / 2
+    if wall:
+        snap_to_wall(cell, heading, d)
+    return wall, d
 
 
 # ===========================================================================
@@ -1695,10 +1661,8 @@ def phase1(coords):
     street, turns, readings = [], [], {}
     exit_cell = None
     complete = False
-    dead_end = unturn = False
+    dead_end = False
     cell, heading = entry_cell, entry_heading
-    just_turned_in = None
-    overshoot = max(0.0, 0.5 * TILE - TOUCH_REACH_CM) + TOUCH_MARGIN_CM
     setback = turn_setback()
 
     while len(street) < MAX_STREET_CELLS:
@@ -1711,80 +1675,78 @@ def phase1(coords):
             complete = True
             break
 
-        tx, ty = cell_center(nxt)
-        hx, hy = DIRS[heading]
-        # Next to the table edge, stop short so the front ball stays on the table.
-        reach = overshoot if in_bounds(step(nxt, heading)) else -edge_setback()
-        result = drive_to(tx + hx * reach, ty + hy * reach, heading,
-                          stop_check=touch_pressed, wall_follow=True)
-
-        if result == "stopped":
-            here = wall_cell_from_touch(heading, nxt)
-            if here == just_turned_in:
-                print("--> Dead end at %s" % (here,))
-                complete = dead_end = unturn = True
-                break
-            # Read the right side now, while the ultrasonic is still beside the
-            # corner square (backing up would move it into the square before).
-            wall, dist = right_wall(here, heading)
-            readings[str(here)] = dist
-            if here not in street:
-                street.append(here)
-            ahead_box = step(here, heading)
-            if in_bounds(ahead_box):
-                known_walls.add(ahead_box)
-            if wall and in_bounds(step(here, heading + 90)):
-                known_walls.add(step(here, heading + 90))
-            new_heading = (heading + 270) % 360 if wall else (heading + 90) % 360
-            print(">>> Wall ahead in %s, right %s (%.0f cm): turning %s"
-                  % (here, "wall" if wall else "open", dist, "LEFT" if wall else "RIGHT"))
-            side = -1 if wall else 1
-            hx, hy = DIRS[heading]
-            cx, cy = cell_center(here)
-            if use_arc(side):
-                # Back up to where the curve starts and drive it. A left curve
-                # that jams against a wall means a dead end: drive back out.
-                ax, ay = arc_start(here, heading, side)
-                reverse_to(ax, ay, heading, lane=(cx, cy))
-                done = arc_turn(side, abort_if_stuck=wall)
-                if done < 90.0 - ARC_LEAD_DEG - 0.5:
-                    print("--> Dead end at %s (blocked on the left too)" % (here,))
-                    arc_turn(side, direction=-1, angle=done)
-                    complete = dead_end = True
-                    break
-            else:
-                # Back off to the turning spot (wheels at the back: the front
-                # swings wide, so the axle turns behind the square's centre).
-                # Only ever back up here: if the rod is long enough that the
-                # robot is already behind that spot, it turns where it is.
-                tx, ty = cx - hx * setback, cy - hy * setback
-                if leg_errors(tx, ty, heading)[0] < -POSITION_TOLERANCE_CM:
-                    settle_on_target(tx, ty, heading)
+        # 1. Look ahead without moving: is there a wall at the end of this
+        #    square, at the end of the next one, or further away?
+        ahead, d = wall_ahead_in(cell, heading)
+        if ahead is None:
+            # Straight square: drive to its centre, then look to the side(s).
+            # Next to the table edge, stop short so the front ball stays on the table.
+            tx, ty = cell_center(nxt)
+            if not in_bounds(step(nxt, heading)):
+                hx, hy = DIRS[heading]
+                tx, ty = tx - hx * edge_setback(), ty - hy * edge_setback()
+            drive_leg(tx, ty, heading)
+            cell = nxt
+            sides = [(heading + 90) % 360]
+            if LOOK_LEFT_ON_STRAIGHTS:
+                sides.append((heading + 270) % 360)
+            opening = None
+            for side_h in sides:
+                if side_h == (heading + 270) % 360 and len(sides) == 2:
+                    turn_by(180.0)                      # right -> left through the back
+                wall, sd = look(cell, side_h)
+                readings["%s side %d" % (cell, side_h)] = sd
                 if wall:
-                    # Turning left into a dead end jams the front against the left
-                    # wall: if the turn stops rotating, it's a dead end.
-                    if not turn_by(minimal_turn(new_heading), abort_if_stuck=True):
-                        print("--> Dead end at %s (blocked on the left too)" % (here,))
-                        turn_to_heading(heading)
-                        complete = dead_end = True
-                        break
-                else:
-                    turn_to_heading(new_heading)
-            turns.append([list(here), heading, new_heading])
-            cell, heading, just_turned_in = here, new_heading, here
+                    known_walls.add(step(cell, side_h))
+                elif opening is None:
+                    opening = side_h
+            if opening is not None:
+                exit_cell = cell
+                complete = True
+                print(">>> Open on the side at %s: end of the street" % (cell,))
+                break
+            turn_to_heading(heading)
+            street.append(cell)
+            print(">>> Street cell %s" % (cell,))
             continue
 
-        just_turned_in = None
-        wall, dist = right_wall(nxt, heading)
-        readings[str(nxt)] = dist
-        if not wall:
-            exit_cell = nxt
-            complete = True
-            print(">>> Open on the right and ahead at %s: end of the street" % (nxt,))
-            break
-        street.append(nxt)
-        print(">>> Street cell %s (right wall %.0f cm)" % (nxt, dist))
-        cell = nxt
+        # 2. A wall ahead: the corner is this square or the next one.
+        corner = cell if ahead == "here" else nxt
+        hx, hy = DIRS[heading]
+        cx, cy = cell_center(corner)
+        spot = (cx - hx * setback, cy - hy * setback)    # where the robot turns
+        snap_to_wall(corner, heading, d)
+        drive_along_lane(spot[0], spot[1], heading)
+        snap_to_wall(corner, heading)
+        settle_on_target(spot[0], spot[1], heading)
+        if corner != entry_cell and corner not in street:
+            street.append(corner)
+        if in_bounds(step(corner, heading)):
+            known_walls.add(step(corner, heading))
+        readings["%s ahead" % (corner,)] = d
+
+        # 3. Look right; if that's a wall, turn round to look left, swinging
+        #    through the open side behind rather than the wall ahead.
+        right_h, left_h = (heading + 90) % 360, (heading + 270) % 360
+        wall_r, dr = look(corner, right_h)
+        if not wall_r:
+            new_heading = right_h
+        else:
+            known_walls.add(step(corner, right_h))
+            turn_by(180.0)
+            wall_l, dl = look(corner, left_h)
+            if wall_l:
+                known_walls.add(step(corner, left_h))
+                print("--> Dead end at %s (walls ahead, right and left)" % (corner,))
+                turn_to_heading(heading)
+                complete = dead_end = True
+                cell = corner
+                break
+            new_heading = left_h
+        print(">>> Wall ahead in %s: turning %s"
+              % (corner, "RIGHT" if new_heading == right_h else "LEFT"))
+        turns.append([list(corner), heading, new_heading])
+        cell, heading = corner, new_heading
 
     walls = inferred_walls(street, entry_cell, exit_cell)
     known_walls.update(walls)
@@ -1805,14 +1767,6 @@ def phase1(coords):
 
     if exit_cell is None and street:
         # Still inside the street, where the robot can't turn around: back out.
-        if unturn:
-            # It turned left and then touched a wall: go back to where it
-            # turned and face the way it came in before reversing out.
-            here, before, after = turns[-1]
-            hx, hy = DIRS[before]
-            cx, cy = cell_center(tuple(here))
-            reverse_to(cx - hx * setback, cy - hy * setback, after)
-            turn_to_heading(before)
         reverse_out([entry_cell] + street, walls)
     return_to_origin(walls | set(street), walls)
     print("Phase 1 time: %.1f s" % (time.monotonic() - t0))
@@ -1847,13 +1801,7 @@ def street_pass(street_map, walls):
     paddle_on()
 
     route = [entry_cell] + street + ([exit_cell] if exit_cell else [])
-
-    def at_stop(cell, h):
-        if cell in street:
-            right_wall(cell, h)          # sideways correction off the right wall
-
-    follow_legs(cells_to_legs(route), walls, at_stop=at_stop,
-                turn_after=exit_cell is not None)
+    follow_legs(cells_to_legs(route), walls, turn_after=exit_cell is not None)
     if exit_cell is None and street:
         reverse_out(route, walls)        # dead end: back out the way it came
     if PADDLE_OFF_AFTER_STREET:
@@ -1983,9 +1931,8 @@ def wait_for_resume():
 def test_sensors():
     print("Ctrl+C to stop")
     while True:
-        print("touch: %d | right US: %5.1f cm | left light: %s | right light: %s"
-              % (touch_pressed(), read_right_distance(),
-                 read_light(left_light), read_light(right_light)))
+        print("front US: %5.1f cm | left light: %s | right light: %s"
+              % (front_distance(), read_light(left_light), read_light(right_light)))
         time.sleep(0.3)
 
 
