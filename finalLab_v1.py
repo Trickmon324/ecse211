@@ -108,6 +108,12 @@ PADDLE_PARK_AFTER_STREET = True   # once out of the street, turn the paddle whee
                                   # starting angle and stop it there
 PADDLE_DEG_PER_TURN = 360.0  # motor degrees for one full paddle-wheel turn (change if geared)
 PADDLE_PARK_DPS = 180        # speed while parking the paddle wheel
+PADDLE_STOP_IN_TURNS = True  # while turning in the street: park the paddle wheel at its
+                             # starting angle so it can't hit the walls, then restart it
+TURN_PADDLE_STOP_AT = 0.10   # start parking this far into a turn (0.10 = 10%)
+TURN_PADDLE_RESUME_AT = 0.70 # spin again this far into the turn (0.70 = 70%)
+TURN_PADDLE_PARK_DPS = 720   # parking speed during a turn (fast, so it's parked in time)
+TURN_PADDLE_MIN_DEG = 30.0   # smaller turns (small corrections) don't stop the paddle
 GATE_POWER = 35
 GATE_OPEN_DEGREES = 90.0     # flip the sign if the gate opens the wrong way
 GATE_TIMEOUT_S = 3.0
@@ -1051,6 +1057,7 @@ def turn_by(angle, abort_if_stuck=False):
     lead = turn_coast[sign]
     started = time.monotonic()
     stall = StallBoost()
+    guard = PaddleTurnGuard(angle)
     progress_at, progress_deg = started, 0.0
     unsticks = 0
     timeout = TURN_TIMEOUT_S * max(1.0, abs(angle) / 90.0)   # 360s get four times as long
@@ -1059,6 +1066,7 @@ def turn_by(angle, abort_if_stuck=False):
         while True:
             done = turned() * sign
             remaining = abs(angle) - done
+            guard.update(done / abs(angle))
             if remaining <= lead:
                 break
             now = time.monotonic()
@@ -1120,6 +1128,7 @@ def turn_by(angle, abort_if_stuck=False):
                 pulse = min(0.25, pulse * 1.6)
     finally:
         stop()
+        guard.finish()
     return True
 
 
@@ -1337,6 +1346,7 @@ def arc_turn(side, direction=1, angle=90.0, abort_if_stuck=False):
     s0 = motion_state()
     started = time.monotonic()
     progress_at, progress_trav = started, s0[5]
+    guard = PaddleTurnGuard(angle)
 
     def wheel_dists():
         s = motion_state()
@@ -1350,6 +1360,7 @@ def arc_turn(side, direction=1, angle=90.0, abort_if_stuck=False):
     try:
         while True:
             done = turned()
+            guard.update(done / angle)
             if done >= angle - ARC_LEAD_DEG:
                 break
             now = time.monotonic()
@@ -1379,6 +1390,7 @@ def arc_turn(side, direction=1, angle=90.0, abort_if_stuck=False):
             time.sleep(LOOP_SECONDS)
     finally:
         stop()
+        guard.finish()
     time.sleep(TURN_SETTLE_SECONDS)
     rest = (angle - turned()) * side * direction
     turn_by(rest)                                       # tidy up the last few degrees
@@ -1464,14 +1476,62 @@ def travel_to_safest(target_x, target_y):
 # ===========================================================================
 # Paddle wheel and rear gate
 # ===========================================================================
+_paddle_wanted = False       # True while the paddle wheel is meant to be spinning
+
+
 def paddle_on():
+    global _paddle_wanted
     print("--> Paddle wheel ON")
+    _paddle_wanted = True
     paddle_motor.set_dps(PADDLE_DPS)
 
 
 def paddle_off():
+    global _paddle_wanted
+    _paddle_wanted = False
     paddle_motor.set_dps(0)
     paddle_motor.set_power(0)
+
+
+class PaddleTurnGuard:
+    """
+    During a turn: about 10% in, keep the paddle wheel turning the way it
+    spins until it's at its starting angle and stop it there (so it can't
+    catch the far wall); about 70% in, start it spinning again. Call
+    update(fraction_done) every loop and finish() when the turn ends.
+    """
+    def __init__(self, angle):
+        self.active = (PADDLE_STOP_IN_TURNS and _paddle_wanted
+                       and abs(angle) >= TURN_PADDLE_MIN_DEG)
+        self.state = "spinning"
+        self.sign = 1 if PADDLE_DPS >= 0 else -1
+        self.target = None
+
+    def update(self, fraction):
+        if not self.active:
+            return
+        if self.state == "spinning" and fraction >= TURN_PADDLE_STOP_AT:
+            pos = paddle_motor.get_encoder() * self.sign
+            turn = PADDLE_DEG_PER_TURN
+            self.target = (math.floor(pos / turn) + 1) * turn   # next full turn ahead
+            # Position control: the motor itself slows and stops exactly on the
+            # starting angle, then holds it there.
+            paddle_motor.set_limits(dps=TURN_PADDLE_PARK_DPS)
+            paddle_motor.set_position(self.sign * self.target)
+            self.state = "parking"
+        if self.state == "parking":
+            if paddle_motor.get_encoder() * self.sign >= self.target - 3:
+                self.state = "parked"
+        if self.state in ("parking", "parked") and fraction >= TURN_PADDLE_RESUME_AT:
+            if self.state == "parking":
+                print("--> Paddle wheel wasn't parked in time (raise TURN_PADDLE_PARK_DPS)")
+            self.finish()
+
+    def finish(self):
+        if self.active and self.state != "spinning" and _paddle_wanted:
+            paddle_motor.set_dps(PADDLE_DPS)
+        self.state = "spinning"
+        self.active = False
 
 
 def paddle_park():
@@ -1482,14 +1542,16 @@ def paddle_park():
     pos = paddle_motor.get_encoder() * sign
     target = (math.floor(pos / turn) + 1) * turn          # next full turn ahead
     print("--> Parking the paddle wheel")
-    paddle_motor.set_dps(sign * PADDLE_PARK_DPS)
+    paddle_motor.set_limits(dps=PADDLE_PARK_DPS)
+    paddle_motor.set_position(sign * target)      # stops exactly on the starting angle
     t0 = time.monotonic()
     try:
-        while paddle_motor.get_encoder() * sign < target - 2:
+        while paddle_motor.get_encoder() * sign < target - 3:
             if time.monotonic() - t0 > 4.0:
                 print("--> WARNING: paddle wheel didn't reach its starting angle")
                 break
             time.sleep(0.01)
+        time.sleep(0.2)                           # let it settle on the angle
     finally:
         paddle_off()
 
