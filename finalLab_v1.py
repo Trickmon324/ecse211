@@ -58,7 +58,7 @@ RIGHT_WHEEL_SCALE = 1.0     # distance correction for a wheel of a different siz
 LEFT_POWER_FACTOR = 1.0     # motor strength: every power sent to the left motor is multiplied
 RIGHT_POWER_FACTOR = 1.0    # by this (e.g. 0.95 to tone down a stronger right motor)
 TRACK_WIDTH = 15            # TODO cm between the centres of the two drive wheels
-RIGHT_TURN_FACTOR = 1.0     # TODO from RUN_MODE = "calibrate_turn"
+RIGHT_TURN_FACTOR = 0.98     # TODO from RUN_MODE = "calibrate_turn"
 LEFT_TURN_FACTOR = 1.0      # TODO from RUN_MODE = "calibrate_turn"
 SENSOR_OFFSET = 4.7         # TODO cm the light sensors sit ahead of the axle
 SENSOR_SEPARATION = 12.65   # TODO cm between the two light sensors
@@ -123,7 +123,7 @@ GATE_OPEN_WAIT_S = 1.0
 PHASE2_MAX_PASSES = 1        # 2 = go back for a second pass if time allows
 SECOND_PASS_MIN_TIME_LEFT_S = 60.0
 PHASE_TIME_LIMIT_S = 120.0
-PHASE2_TURN_LATER_CM = 1.0   # Phase 2 corners: start each turn this much later (closer
+PHASE2_TURN_LATER_CM = 0.5   # Phase 2 corners: start each turn this much later (closer
                              # to the wall ahead), giving more room on the inside of the
                              # turn and less on the outside. Raise it if the inner side
                              # still comes close to the wall; lower it if the front does.
@@ -145,7 +145,7 @@ AXIS_ORDER = "auto"
 
 # Minimum powers raised to about 20 (from the teammate's tuning): lower powers
 # don't overcome friction on the new robot.
-DRIVE_POWER = 26            # Lab 4 used 15; at 15 each phase runs over 2 minutes
+DRIVE_POWER = 35            # Lab 4 used 15; at 15 each phase runs over 2 minutes
 REVERSE_POWER = 22
 START_POWER = 18
 ACCEL_STEP = 0.1
