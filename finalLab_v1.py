@@ -104,14 +104,20 @@ PHASE1_STOP_MAPPING_AT_S = 85.0   # stop mapping and head home after this long
 # Snow removal (Phase 2)
 # ---------------------------------------------------------------------------
 PADDLE_DPS = 360             # flip the sign if the wheel spins the wrong way
-PADDLE_OFF_AFTER_STREET = False   # True = stop the wheel once out of the street
+PADDLE_PARK_AFTER_STREET = True   # once out of the street, turn the paddle wheel on to its
+                                  # starting angle and stop it there
+PADDLE_DEG_PER_TURN = 360.0  # motor degrees for one full paddle-wheel turn (change if geared)
+PADDLE_PARK_DPS = 180        # speed while parking the paddle wheel
 GATE_POWER = 35
 GATE_OPEN_DEGREES = 90.0     # flip the sign if the gate opens the wrong way
 GATE_TIMEOUT_S = 3.0
 DROP_EDGE_GAP_CM = 1.5      # gap left between the back of the robot and the board edge
                              # (with the container's back at the wheels, this is also
                              # how far the wheels stay from the edge)
-WIGGLE_COUNT = 3
+GATE_SPIN_WHILE_DUMPING = True   # spin the gate continuously outward while dumping, then
+                                 # carry on round to its starting angle to close
+GATE_SPIN_POWER = 40
+WIGGLE_COUNT = 6
 WIGGLE_CM = 2.0
 GATE_OPEN_WAIT_S = 1.0
 PHASE2_MAX_PASSES = 1        # 2 = go back for a second pass if time allows
@@ -121,6 +127,10 @@ PHASE2_TURN_LATER_CM = 1.0   # Phase 2 corners: start each turn this much later 
                              # to the wall ahead), giving more room on the inside of the
                              # turn and less on the outside. Raise it if the inner side
                              # still comes close to the wall; lower it if the front does.
+FLYING_LINE_CORRECTION = True    # Phase 2: correct on grid lines without stopping (the
+                                 # robot works out its angle from when each sensor
+                                 # crosses); the drop-off approach still squares up
+FLY_MAX_GAP_CM = 4.0         # give up if the second sensor hasn't seen the line by then
 TURN_COST = 1.5              # route planner: one 90 deg turn costs this many cells
 NEAR_WALL_COST = 0.3         # route planner: extra cost of a square beside a box
 TURN_NEAR_WALL_COST = 1.5    # route planner: extra cost of turning in a square near a box
@@ -248,7 +258,8 @@ def init_odometer():
     with odo_lock:
         left_motor.reset_encoder()
         right_motor.reset_encoder()
-        gate_motor.reset_encoder()
+        gate_motor.reset_encoder()          # gate closed = 0
+        paddle_motor.reset_encoder()        # paddle wheel's starting angle = 0
         last_left = left_motor.get_encoder()
         last_right = right_motor.get_encoder()
         x, y, theta = START_X, START_Y, START_THETA
@@ -716,6 +727,41 @@ def snap_to_line(target_heading, line_coord, pivot_deg, leg_distance):
     return drift
 
 
+_flying_lines = False        # on during Phase 2 (except the drop-off approach)
+
+
+def fly_snap(target_heading, line_coord, phi_deg, leg_distance):
+    """
+    Correct heading and position after both light sensors crossed a grid line
+    while driving. phi_deg is the robot's real angle to the grid heading
+    (positive = turned clockwise), worked out from the travel between the
+    two sensors' crossings.
+    """
+    global x, y, theta
+    h = int(round(target_heading)) % 360
+    hx, hy = DIRS[h]
+    rx, ry = hy, -hx
+    phi = math.radians(phi_deg)
+    with odo_lock:
+        update_odometer_locked()
+        true_heading = (h + phi_deg) % 360.0
+        err = math.radians(wrap180(true_heading - theta))
+        drift = 0.0
+        if APPLY_LATERAL_DRIFT:
+            drift = max(-MAX_LATERAL_DRIFT_CM, min(MAX_LATERAL_DRIFT_CM,
+                                                   leg_distance * math.sin(err)))
+        # At the second crossing the axle is this far behind the line.
+        behind = SENSOR_OFFSET * math.cos(phi) - (SENSOR_SEPARATION / 2.0) * abs(math.sin(phi))
+        if hx == 0:
+            y = line_coord - hy * behind
+            x += rx * drift
+        else:
+            x = line_coord - hx * behind
+            y += ry * drift
+        theta = true_heading
+    return drift
+
+
 def wall_follow_update(target_x, target_y, heading, always=False):
     """
     One ultrasonic reading while driving down the middle of a row of cells.
@@ -748,7 +794,7 @@ def wall_follow_update(target_x, target_y, heading, always=False):
 
 
 def drive_to(target_x, target_y, heading, light_correction=True, stop_check=None,
-             wall_follow=False):
+             wall_follow=False, flying=None):
     """
     Drive straight to a point. Returns "arrived", or "stopped" if stop_check()
     returned True on the way. Looks for a perpendicular grid line whenever the
@@ -769,6 +815,8 @@ def drive_to(target_x, target_y, heading, light_correction=True, stop_check=None
     started = time.monotonic()
     segment_start_fwd = fwd(state)
     current_base_power = float(START_POWER)
+    if flying is None:
+        flying = _flying_lines
     align = None
     watch = None                         # darkest readings while passing a grid line
     next_wall_read = 0.0
@@ -790,7 +838,7 @@ def drive_to(target_x, target_y, heading, light_correction=True, stop_check=None
                 raise RuntimeError("Forward movement timed out")
 
             along, lateral = leg_errors(target_x, target_y, heading, state)
-            if align is None and along <= 0:
+            if (align is None or align["fly"]) and along <= 0:
                 return "arrived"
 
             l_on = r_on = False
@@ -826,10 +874,37 @@ def drive_to(target_x, target_y, heading, light_correction=True, stop_check=None
                     "theta": state[2],
                     "time": now,
                     "leg_distance": abs(fwd(state) - segment_start_fwd),
+                    "fly": flying,
+                    "trav": state[5],
+                    "first": "L" if (l_on and not r_on) else ("R" if (r_on and not l_on) else "both"),
                 }
 
             boost = stall.update()
-            if align is None:
+            if align is not None and align["fly"]:
+                # Correct without stopping: keep driving and time the second sensor.
+                align["L"] = align["L"] or l_on
+                align["R"] = align["R"] or r_on
+                gap = state[5] - align["trav"]
+                if align["L"] and align["R"]:
+                    sin_phi = max(-0.5, min(0.5, gap / SENSOR_SEPARATION))
+                    phi = math.degrees(math.asin(sin_phi))
+                    if align["first"] == "R":
+                        phi = -phi
+                    elif align["first"] == "both":
+                        phi = 0.0
+                    drift = fly_snap(heading, align["line"], phi, align["leg_distance"])
+                    print("--> Line at %.1f cm (on the move): angle %+.1f deg, drift %+.2f cm"
+                          % (align["line"], phi, drift))
+                    light_stats["squared"] += 1
+                    segment_start_fwd = fwd(motion_state())
+                    line_gate.crossed(now)
+                    align = None
+                elif gap > FLY_MAX_GAP_CM:
+                    print("--> Only one light sensor saw the line; no correction")
+                    light_stats["aborted"] += 1
+                    line_gate.crossed(now)
+                    align = None
+            if align is None or align["fly"]:
                 current_base_power = min(float(DRIVE_POWER), current_base_power + ACCEL_STEP)
                 arrive_cap = SLOW_POWER + (DRIVE_POWER - SLOW_POWER) * min(1.0, along / SLOW_DOWN_CM)
                 drive_powers(heading, min(current_base_power, arrive_cap) + boost,
@@ -1399,6 +1474,26 @@ def paddle_off():
     paddle_motor.set_power(0)
 
 
+def paddle_park():
+    """Keep turning the paddle wheel the way it spins until it's back at its
+    starting angle, then stop it there."""
+    sign = 1 if PADDLE_DPS >= 0 else -1
+    turn = PADDLE_DEG_PER_TURN
+    pos = paddle_motor.get_encoder() * sign
+    target = (math.floor(pos / turn) + 1) * turn          # next full turn ahead
+    print("--> Parking the paddle wheel")
+    paddle_motor.set_dps(sign * PADDLE_PARK_DPS)
+    t0 = time.monotonic()
+    try:
+        while paddle_motor.get_encoder() * sign < target - 2:
+            if time.monotonic() - t0 > 4.0:
+                print("--> WARNING: paddle wheel didn't reach its starting angle")
+                break
+            time.sleep(0.01)
+    finally:
+        paddle_off()
+
+
 def move_gate(degrees):
     start = gate_motor.get_encoder()
     sign = 1 if degrees >= 0 else -1
@@ -1422,6 +1517,25 @@ def open_gate():
 def close_gate():
     print("--> Closing rear gate")
     move_gate(-GATE_OPEN_DEGREES)
+
+
+def gate_spin_start():
+    """Spin the gate continuously outward (the way it opens) to push pom-poms out."""
+    sign = 1 if GATE_OPEN_DEGREES >= 0 else -1
+    print("--> Spinning the rear gate outward")
+    gate_motor.set_power(sign * GATE_SPIN_POWER)
+
+
+def gate_spin_close():
+    """Carry on in the same direction to the gate's starting (closed) angle."""
+    sign = 1 if GATE_OPEN_DEGREES >= 0 else -1
+    pos = gate_motor.get_encoder() * sign
+    rest = (360.0 - pos % 360.0) % 360.0
+    gate_motor.set_power(0)
+    time.sleep(0.1)
+    if rest > 3.0:
+        print("--> Closing rear gate (%.0f deg more)" % rest)
+        move_gate(sign * rest)
 
 
 # ===========================================================================
@@ -1964,8 +2078,8 @@ def street_pass(street_map, walls):
                 turn_after=exit_cell is not None)
     if exit_cell is None and street:
         reverse_out(route, walls)        # dead end: back out the way it came
-    if PADDLE_OFF_AFTER_STREET:
-        paddle_off()
+    if PADDLE_PARK_AFTER_STREET:
+        paddle_park()
 
 
 def deposit(drop_cell, bucket_heading, blocked):
@@ -1974,10 +2088,20 @@ def deposit(drop_cell, bucket_heading, blocked):
     gate faces it, then reverse until the back of the robot is at the edge.
     Driving in nose-first would put the front ball over the edge.
     """
+    global _flying_lines
     inward = (bucket_heading + 180) % 360
     approach = step(drop_cell, inward)
     stand = approach if in_bounds(approach) and approach not in blocked else drop_cell
     print("\n--> Heading to the drop-off %s" % (drop_cell,))
+    flying_before = _flying_lines
+    _flying_lines = False                 # square up properly on the way to the drop-off
+    try:
+        _deposit_at(drop_cell, bucket_heading, blocked, inward, stand)
+    finally:
+        _flying_lines = flying_before
+
+
+def _deposit_at(drop_cell, bucket_heading, blocked, inward, stand):
     go_to_cell(stand, blocked)
     bx, by = DIRS[bucket_heading]
     # If there's a wall on the inward side, turn a little nearer the bucket so
@@ -2001,12 +2125,18 @@ def deposit(drop_cell, bucket_heading, blocked):
     to_axle = 0.5 * TILE - AXLE_TO_REAR_CM - DROP_EDGE_GAP_CM
     reverse_to(cx + bx * to_axle, cy + by * to_axle, inward, line_snap=True)
 
-    open_gate()
+    if GATE_SPIN_WHILE_DUMPING:
+        gate_spin_start()
+    else:
+        open_gate()
     for _ in range(WIGGLE_COUNT):
         move_straight(WIGGLE_CM)          # forward first, so it never backs past the edge
         move_straight(-WIGGLE_CM)
     time.sleep(GATE_OPEN_WAIT_S)
-    close_gate()
+    if GATE_SPIN_WHILE_DUMPING:
+        gate_spin_close()
+    else:
+        close_gate()
     drive_leg(pivot[0], pivot[1], inward, light_correction=False)
     print(">>> Snow deposited")
 
@@ -2021,8 +2151,9 @@ def phase2(street_map, coords):
     avoid = walls | street               # stay out of the street once it's clean
     known_walls.clear()
     known_walls.update(walls)
-    global _turn_later
+    global _turn_later, _flying_lines
     _turn_later = PHASE2_TURN_LATER_CM
+    _flying_lines = FLYING_LINE_CORRECTION
 
     try:
         passes = 0
@@ -2040,7 +2171,10 @@ def phase2(street_map, coords):
             except RuntimeError as e:
                 print("--> WARNING: drop-off stopped early (%s)" % e)
                 stop()
-                close_gate()
+                if GATE_SPIN_WHILE_DUMPING:
+                    gate_spin_close()
+                else:
+                    close_gate()
             time_left = PHASE_TIME_LIMIT_S - (time.monotonic() - t0)
             if passes >= PHASE2_MAX_PASSES or time_left < SECOND_PASS_MIN_TIME_LEFT_S:
                 break
@@ -2048,6 +2182,7 @@ def phase2(street_map, coords):
     finally:
         paddle_off()
         _turn_later = 0.0
+        _flying_lines = False
     print("Phase 2 time: %.1f s" % (time.monotonic() - t0))
     print_light_stats("Phase 2")
 
