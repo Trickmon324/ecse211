@@ -103,7 +103,7 @@ PHASE1_STOP_MAPPING_AT_S = 85.0   # stop mapping and head home after this long
 # ---------------------------------------------------------------------------
 # Snow removal (Phase 2)
 # ---------------------------------------------------------------------------
-PADDLE_DPS = 360             # flip the sign if the wheel spins the wrong way
+PADDLE_DPS = -360             # flip the sign if the wheel spins the wrong way
 PADDLE_PARK_AFTER_STREET = True   # once out of the street, turn the paddle wheel on to its
                                   # starting angle and stop it there
 PADDLE_DEG_PER_TURN = 360.0  # motor degrees for one full paddle-wheel turn (change if geared)
