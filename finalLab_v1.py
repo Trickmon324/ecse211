@@ -137,6 +137,10 @@ FLYING_LINE_CORRECTION = True    # Phase 2: correct on grid lines without stoppi
                                  # robot works out its angle from when each sensor
                                  # crosses); the drop-off approach still squares up
 FLY_MAX_GAP_CM = 4.0         # give up if the second sensor hasn't seen the line by then
+SQUARE_LINES_BEFORE_DROP = 2 # on the way to the drop-off, stop and square up only on the
+                             # last this-many lines (the rest are corrected on the move)
+SQUARE_WHEN_REVERSING = True # backing up to the drop-off edge: stop each wheel on the
+                             # line and square up one last time
 TURN_COST = 1.5              # route planner: one 90 deg turn costs this many cells
 NEAR_WALL_COST = 0.3         # route planner: extra cost of a square beside a box
 TURN_NEAR_WALL_COST = 1.5    # route planner: extra cost of turning in a square near a box
@@ -151,7 +155,8 @@ AXIS_ORDER = "auto"
 
 # Minimum powers raised to about 20 (from the teammate's tuning): lower powers
 # don't overcome friction on the new robot.
-DRIVE_POWER = 35            # Lab 4 used 15; at 15 each phase runs over 2 minutes
+DRIVE_POWER = 35            # driving speed OUTSIDE the street (both phases)
+STREET_DRIVE_POWER = 35     # driving speed INSIDE the street (Phase 1 mapping, Phase 2 clearing)
 REVERSE_POWER = 22
 START_POWER = 18
 ACCEL_STEP = 0.1
@@ -734,6 +739,23 @@ def snap_to_line(target_heading, line_coord, pivot_deg, leg_distance):
 
 
 _flying_lines = False        # on during Phase 2 (except the drop-off approach)
+_square_near = None          # (x, y): within _square_radius of it, lines are squared up
+_square_radius = 0.0         # properly even when _flying_lines is on
+_in_street = False           # True while driving inside the street
+
+
+def cruise_power():
+    return STREET_DRIVE_POWER if _in_street else DRIVE_POWER
+
+
+def flying_here(state):
+    """On-the-move correction, unless close to where it must square up."""
+    if not _flying_lines:
+        return False
+    if _square_near is not None:
+        if math.hypot(state[0] - _square_near[0], state[1] - _square_near[1]) <= _square_radius:
+            return False
+    return True
 
 
 def fly_snap(target_heading, line_coord, phi_deg, leg_distance):
@@ -821,8 +843,6 @@ def drive_to(target_x, target_y, heading, light_correction=True, stop_check=None
     started = time.monotonic()
     segment_start_fwd = fwd(state)
     current_base_power = float(START_POWER)
-    if flying is None:
-        flying = _flying_lines
     align = None
     watch = None                         # darkest readings while passing a grid line
     next_wall_read = 0.0
@@ -880,7 +900,7 @@ def drive_to(target_x, target_y, heading, light_correction=True, stop_check=None
                     "theta": state[2],
                     "time": now,
                     "leg_distance": abs(fwd(state) - segment_start_fwd),
-                    "fly": flying,
+                    "fly": flying if flying is not None else flying_here(state),
                     "trav": state[5],
                     "first": "L" if (l_on and not r_on) else ("R" if (r_on and not l_on) else "both"),
                 }
@@ -911,8 +931,9 @@ def drive_to(target_x, target_y, heading, light_correction=True, stop_check=None
                     line_gate.crossed(now)
                     align = None
             if align is None or align["fly"]:
-                current_base_power = min(float(DRIVE_POWER), current_base_power + ACCEL_STEP)
-                arrive_cap = SLOW_POWER + (DRIVE_POWER - SLOW_POWER) * min(1.0, along / SLOW_DOWN_CM)
+                cruise = cruise_power()
+                current_base_power = min(float(cruise), current_base_power + ACCEL_STEP)
+                arrive_cap = SLOW_POWER + (cruise - SLOW_POWER) * min(1.0, along / SLOW_DOWN_CM)
                 drive_powers(heading, min(current_base_power, arrive_cap) + boost,
                              bias=-CROSS_TRACK_KP * lateral)
             else:
@@ -973,14 +994,17 @@ def settle_on_target(target_x, target_y, heading):
             stop()
 
 
-def reverse_to(target_x, target_y, heading, lane=None, lane_always=False, line_snap=False):
+def reverse_to(target_x, target_y, heading, lane=None, lane_always=False, line_snap=False,
+               square=False):
     """
     Back up in a straight line to a point behind the robot while facing
     `heading`. Steers toward the line through the target, like drive_to.
     With `lane` (any point on the street's centre line), it also corrects its
     sideways position off the right wall as it goes. With line_snap, each grid
     line the light sensors cross resets how far along it is (used for the
-    drop-off, where it has to stop right at the board edge).
+    drop-off, where it has to stop right at the board edge). With square, it
+    also stops the wheel whose sensor reaches the line first and backs the
+    other one onto it, so the robot ends up square to the line.
     """
     started = time.monotonic()
     base = float(START_POWER)
@@ -988,16 +1012,52 @@ def reverse_to(target_x, target_y, heading, lane=None, lane_always=False, line_s
     next_wall_read = 0.0
     snapped_lines = set()
     grid_h = grid_heading(heading)
+    start_fwd = forward_coord(grid_h)
+    align = None
     try:
         while True:
             now = time.monotonic()
+            if align is not None:
+                along = leg_errors(target_x, target_y, heading)[0]
+                if along >= 0:
+                    break                        # never back past the target
+                l_on, r_on = on_line(left_light), on_line(right_light)
+                align["L"] = align["L"] or l_on
+                align["R"] = align["R"] or r_on
+                boost = stall.update()
+                pivot = wrap180(motion_state()[2] - align["theta"])
+                if align["L"] and align["R"]:
+                    stop()
+                    time.sleep(0.05)
+                    pivot = wrap180(motion_state()[2] - align["theta"])
+                    leg = abs(forward_coord(grid_h) - start_fwd)
+                    snap_to_line(heading, align["line"], pivot, -leg)
+                    print("--> Squared on the line at %.1f cm while reversing (angle %+.1f deg)"
+                          % (abs(align["line"]), -pivot * (1.0 + ALIGN_LEVER_RATIO)))
+                    light_stats["squared"] += 1
+                    align = None
+                    base = float(START_POWER)
+                elif now - align["time"] >= ALIGN_TIMEOUT_SECONDS or abs(pivot) > MAX_ALIGN_PIVOT_DEG:
+                    print("--> Reverse squaring aborted; distance correction only")
+                    light_stats["aborted"] += 1
+                    align = None
+                else:
+                    left_motor.set_power(0 if align["L"] else -(ALIGN_POWER + boost))
+                    right_motor.set_power(0 if align["R"] else -(ALIGN_POWER + boost))
+                    time.sleep(LOOP_SECONDS)
+                    continue
             if line_snap:
                 sensor_fwd = forward_coord(grid_h) + SENSOR_OFFSET
                 line = round(sensor_fwd / TILE) * TILE
                 if (abs(sensor_fwd - line) <= PERP_LINE_TOLERANCE_CM and line not in snapped_lines
                         and (on_line(left_light) or on_line(right_light))):
+                    l_on, r_on = on_line(left_light), on_line(right_light)
                     set_forward_coord(grid_h, line - SENSOR_OFFSET)
                     snapped_lines.add(line)
+                    if square and not (l_on and r_on):
+                        align = {"line": line, "L": l_on, "R": r_on,
+                                 "theta": motion_state()[2], "time": now}
+                        continue
                     light_stats["squared"] += 1
                     print("--> Line at %.1f cm while reversing: distance corrected" % abs(line))
             if lane is not None and WALL_FOLLOW and now >= next_wall_read:
@@ -1972,8 +2032,11 @@ def phase1(coords):
     blocked = {first_cell, left_flank, right_flank}
     known_walls.clear()
     known_walls.update(c for c in (left_flank, right_flank) if in_bounds(c))
+    global _in_street
+    _in_street = False
     leave_origin(entry_cell, blocked)
     turn_safely(entry_heading, blocked)
+    _in_street = True                    # mapping speed from here
 
     street, turns, readings = [], [], {}
     exit_cell = None
@@ -2097,6 +2160,7 @@ def phase1(coords):
             reverse_to(cx - hx * setback, cy - hy * setback, after)
             turn_to_heading(before)
         reverse_out([entry_cell] + street, walls)
+    _in_street = False
     return_to_origin(walls | set(street), walls)
     print("Phase 1 time: %.1f s" % (time.monotonic() - t0))
     print_light_stats("Phase 1")
@@ -2129,7 +2193,17 @@ def street_pass(street_map, walls):
     go_to_cell(entry_cell, walls | set(street))
     turn_safely(entry_heading, walls | set(street))
     paddle_on()
+    global _in_street
+    _in_street = True
+    try:
+        _clear_street(entry_cell, street, exit_cell, walls)
+    finally:
+        _in_street = False
+    if PADDLE_PARK_AFTER_STREET:
+        paddle_park()
 
+
+def _clear_street(entry_cell, street, exit_cell, walls):
     route = [entry_cell] + street + ([exit_cell] if exit_cell else [])
 
     def at_stop(cell, h):
@@ -2140,8 +2214,6 @@ def street_pass(street_map, walls):
                 turn_after=exit_cell is not None)
     if exit_cell is None and street:
         reverse_out(route, walls)        # dead end: back out the way it came
-    if PADDLE_PARK_AFTER_STREET:
-        paddle_park()
 
 
 def deposit(drop_cell, bucket_heading, blocked):
@@ -2150,17 +2222,19 @@ def deposit(drop_cell, bucket_heading, blocked):
     gate faces it, then reverse until the back of the robot is at the edge.
     Driving in nose-first would put the front ball over the edge.
     """
-    global _flying_lines
+    global _square_near, _square_radius
     inward = (bucket_heading + 180) % 360
     approach = step(drop_cell, inward)
     stand = approach if in_bounds(approach) and approach not in blocked else drop_cell
     print("\n--> Heading to the drop-off %s" % (drop_cell,))
-    flying_before = _flying_lines
-    _flying_lines = False                 # square up properly on the way to the drop-off
+    # Correct on the move most of the way; square up properly on the last
+    # lines before the spot where it turns around.
+    _square_near = cell_center(stand)
+    _square_radius = (SQUARE_LINES_BEFORE_DROP - 0.5) * TILE + SENSOR_OFFSET + 5.0
     try:
         _deposit_at(drop_cell, bucket_heading, blocked, inward, stand)
     finally:
-        _flying_lines = flying_before
+        _square_near = None
 
 
 def _deposit_at(drop_cell, bucket_heading, blocked, inward, stand):
@@ -2185,7 +2259,8 @@ def _deposit_at(drop_cell, bucket_heading, blocked, inward, stand):
     pivot = motion_state()[:2]            # where it really turned (it may have shifted)
     cx, cy = cell_center(drop_cell)
     to_axle = 0.5 * TILE - AXLE_TO_REAR_CM - DROP_EDGE_GAP_CM
-    reverse_to(cx + bx * to_axle, cy + by * to_axle, inward, line_snap=True)
+    reverse_to(cx + bx * to_axle, cy + by * to_axle, inward, line_snap=True,
+               square=SQUARE_WHEN_REVERSING)
 
     if GATE_SPIN_WHILE_DUMPING:
         gate_spin_start()
@@ -2213,7 +2288,8 @@ def phase2(street_map, coords):
     avoid = walls | street               # stay out of the street once it's clean
     known_walls.clear()
     known_walls.update(walls)
-    global _turn_later, _flying_lines
+    global _turn_later, _flying_lines, _in_street
+    _in_street = False
     _turn_later = PHASE2_TURN_LATER_CM
     _flying_lines = FLYING_LINE_CORRECTION
 
